@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUpRight } from "lucide-react";
+import { toggleMenu } from "@/lib/view";
 import trace from "@/data/sajilo-trace.json";
 import { highlightLines } from "@/lib/sajilo-highlight";
 
@@ -366,7 +367,9 @@ platform   Linux`}</pre>; break;
     <div className="tx" role="region" aria-label="Portfolio terminal">
       <header className="tx-top">
         <span>suraj@portfolio <span className="tx-dim">{displayPath(section)}</span></span>
-        <button type="button" onClick={() => onExit?.()}>Back to site <kbd>⌘K</kbd></button>
+        <span className="tx-tools">
+          <button type="button" onClick={toggleMenu} data-menu-button aria-haspopup="dialog">Menu<i className="menu-symbol" aria-hidden="true"><b /><b /></i></button>
+        </span>
       </header>
 
       <div className="tx-screen" ref={screenRef} onClick={(event) => { if (!(event.target as HTMLElement).closest("a, button") && !window.getSelection()?.toString()) inputRef.current?.focus({ preventScroll: true }); }}>

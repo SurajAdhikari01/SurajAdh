@@ -13,11 +13,12 @@ const modes: { id: Mode; label: string; name: string; href: string }[] = [
   { id: "3d", label: "3D", name: "3D climb", href: "/explore" },
 ];
 
-type Props = { value: Mode; onSelect: (mode: Mode) => void; onReach: (mode: Mode) => void };
+type Props = { value: Mode; onSelect: (mode: Mode) => void; onReach: (mode: Mode) => void; overMenu: boolean };
 
-export function ModeSwitch({ value, onSelect, onReach }: Props) {
+export function ModeSwitch({ value, onSelect, onReach, overMenu }: Props) {
   return (
-    <nav className={`mode-switch is-${value}`} aria-label="View">
+    <nav className={`mode-switch is-${value}${overMenu ? " is-over-menu" : ""}`} aria-label="View">
+      <div className="mode-switch-views">
       <span
         className="mode-switch-thumb"
         style={{ transform: `translateX(${modes.findIndex(({ id }) => id === value) * 100}%)` }}
@@ -42,6 +43,7 @@ export function ModeSwitch({ value, onSelect, onReach }: Props) {
           }}
         >{label}</a>
       ))}
+      </div>
     </nav>
   );
 }

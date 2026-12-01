@@ -1,16 +1,15 @@
 import { useSyncExternalStore } from "react";
 
 /*
- * Which view of the portfolio is showing. The three are a stack of sheets:
- * the 3D climb in front, the 2D site behind it, the terminal at the back.
- * The home page owns the first turn (2D and CLI share its route) and the
- * explore host the second, so what they both need to know lives here.
+ * Which view of the portfolio is showing: the terminal, the 2D site or the 3D
+ * climb. The home page has the first two, the explore host has the third and
+ * all the travelling between them, so what they both need lives here.
  */
 
 export type Mode = "cli" | "2d" | "3d";
 type View = {
   cli: boolean;
-  /** Where a turn under way is heading. */
+  /** Where a flight under way is heading. */
   target: Mode | null;
   /** The first page is up: what follows is moving around inside the site. */
   landed: boolean;
@@ -36,11 +35,22 @@ const subscribe = (listener: () => void) => {
 export const getView = () => view;
 export const useView = () => useSyncExternalStore(subscribe, getView, () => initial);
 
-// The home page's own page turn, while that page is up.
-type HomeTurn = (mode: "cli" | "2d") => void;
-let homeTurn: HomeTurn | null = null;
-export const turnHome: HomeTurn = (mode) => homeTurn?.(mode);
-export function onHomeTurn(turn: HomeTurn) {
-  homeTurn = turn;
-  return () => { if (homeTurn === turn) homeTurn = null; };
+// One component offers to do something, another asks for it.
+function line<A extends unknown[]>() {
+  let answer: ((...args: A) => void) | null = null;
+  return {
+    call: (...args: A) => answer?.(...args),
+    on: (next: (...args: A) => void) => {
+      answer = next;
+      return () => { if (answer === next) answer = null; };
+    },
+  };
 }
+
+/** Puts the home page straight into a mode. */
+export const home = line<["cli" | "2d"]>();
+/** Travels to a view. */
+export const travelTo = line<[Mode]>();
+/** Opens or closes the menu of the view that is up. */
+export const menu = line<[]>();
+export const toggleMenu = () => menu.call();

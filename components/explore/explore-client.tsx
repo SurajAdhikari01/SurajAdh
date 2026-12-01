@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowDown, ArrowUpRight, Moon, Sun } from "lucide-react";
+import { toggleMenu } from "@/lib/view";
 import { ExploreLoader } from "./loader";
 import { CHAPTERS, LEG_METRES, STATIONS } from "./world";
 import type { Chapter, ExploreProject } from "./world";
@@ -118,6 +119,13 @@ export function ExploreClient({ projects, shown, active: current }: {
     el.scrollTo({ top: sections.current[index]?.offsetTop ?? 0, behavior: reducedMotion ? "auto" : "smooth" });
   }, [reducedMotion]);
 
+  // The menu's way of going to a stop.
+  useEffect(() => {
+    const go = (event: Event) => jump((event as CustomEvent<number>).detail);
+    window.addEventListener("explore-chapter", go);
+    return () => window.removeEventListener("explore-chapter", go);
+  }, [jump]);
+
   const toggleNight = () => {
     const next = !night;
     document.documentElement.classList.toggle("dark", next);
@@ -211,6 +219,9 @@ export function ExploreClient({ projects, shown, active: current }: {
       <header className="xp-top">
         <Link href="/" className="xp-brand">Suraj Adhikari</Link>
         <div className="xp-controls">
+          <button type="button" className="xp-menu" onClick={toggleMenu} data-menu-button aria-haspopup="dialog">
+            Menu<i className="menu-symbol" aria-hidden="true"><b /><b /></i>
+          </button>
           <button type="button" className="xp-round" onClick={toggleNight} aria-label={night ? "Climb by day" : "Climb by night"}>
             {night ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
           </button>

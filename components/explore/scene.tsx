@@ -42,7 +42,7 @@ type Props = {
   playhead: RefObject<number>;
   /** Off screen the scene is built in idle moments, then stops drawing. */
   visible: boolean;
-  /** On screen at all, as it is while its sheet is being turned. */
+  /** Being looked at, and not just held still in flight. */
   shown: boolean;
   /** How much of what the first view needs is built, 0 to 1. */
   onProgress: (built: number) => void;
@@ -255,7 +255,7 @@ function whenIdle(cb: () => void, timeout = 300) {
   return () => window.clearTimeout(id);
 }
 
-// Out of sight, work also waits for any page turn to finish first.
+// Out of sight, work also waits for any flight to finish first.
 function whenSettled(cb: () => void) {
   let cancel = () => {};
   const attempt = () => {
@@ -2263,8 +2263,8 @@ function Ready({ onWarm, onReady, night, staged, visible }: { onWarm: () => void
       redraw();
     });
   }, [night, staged]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Paused, the last frame still shows through the corner of the 2D page:
-  // draw a fresh one whenever the light or the size of it changes.
+  // Paused, its last frame is what a flight comes down to: draw a fresh one
+  // whenever the light or the size of it changes.
   const get = useThree((s) => s.get);
   const size = useThree((s) => s.size);
   const redraw = () => {
@@ -2514,6 +2514,8 @@ export default function ExploreScene(props: Props) {
       <Canvas
         onCreated={created}
         className="xp-canvas"
+        // Measured by layout, not on screen: on the map the page is scaled down.
+        resize={{ offsetSize: true, scroll: false }}
         shadows={{ type: THREE.VSMShadowMap }}
         dpr={dpr}
         frameloop={drawing && (shown || !watching) ? "always" : "never"}

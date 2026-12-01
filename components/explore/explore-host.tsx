@@ -4,17 +4,19 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import dynamic from "next/dynamic";
 import { usePathname, useRouter } from "next/navigation";
 import { ModeSwitch } from "@/components/mode-switch";
-import { TURN_MS, afterPaint, flatCorner, foldAt, prefersStill, pulledThrough, restingCorner, turn, turnedCorner, type Point } from "@/lib/page-fold";
-import { setView, turnHome, useView, type Mode } from "@/lib/view";
+import { ISLAND, MenuPanel, currentItem, goToItem, itemCount } from "@/components/travel/menu-panel";
+import { useTravel } from "@/components/travel/use-travel";
+import { afterPaint, prefersStill } from "@/lib/motion";
+import { getView, home, menu, setView, travelTo, useView, type Mode } from "@/lib/view";
 import type { ExploreProject } from "./world";
 import "@/app/explore/explore.css";
 
 /*
- * Keeps the mountain alive between pages. It sits above the routes, as the
- * front sheet of the stack: going back to the 2D site only folds it away and
- * pauses it, so the built scene and the reader's place on the trail are still
- * there on return. From the home page it is also built ahead of time, in idle
- * moments.
+ * Sits above the routes. It keeps the mountain alive: going back to the 2D
+ * site only hides and pauses it, so the built scene and the reader's place on
+ * the trail are still there on return, and from the home page it is built
+ * ahead of time, in idle moments. And it runs the travelling between views,
+ * which has to outlive the pages it goes between.
  */
 
 // Loaded on demand: just importing the world works out the whole trail.
@@ -29,158 +31,169 @@ function canPreload() {
   return !window.matchMedia("(pointer: coarse) and (max-width: 900px)").matches;
 }
 
-// Once a page just mounted has drawn itself and stopped holding up frames:
-// a few smooth ones in a row, or at most most of a second.
-function onceQuiet(cb: () => void) {
-  const started = performance.now();
-  let last = started;
-  let smooth = 0;
-  let frame = 0;
-  const step = (now: number) => {
-    smooth = now - last < 24 ? smooth + 1 : 0;
-    last = now;
-    if ((smooth >= 3 && now - started > 120) || now - started > 800) cb();
-    else frame = requestAnimationFrame(step);
-  };
-  frame = requestAnimationFrame(step);
-  return () => cancelAnimationFrame(frame);
-}
-
 export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
   const router = useRouter();
   const pathname = usePathname().replace(/(.)\/$/, "$1");
   const onExplore = pathname === "/explore";
   const onHome = pathname === "/";
   const { cli, target, terminal } = useView();
+  const travel = useTravel();
+  const { phase } = travel;
   const [mounted, setMounted] = useState(onExplore);
-  // Where the sheet lies, or was last lying if it is on the move.
-  const [open, setOpen] = useState(onExplore);
-  const [moving, setMoving] = useState<"in" | "out" | null>(null);
-  // Until it is first laid out, all of it shows or none does.
-  const [firstClip] = useState(onExplore ? undefined : { clipPath: "polygon(0 0, 0 0, 0 0)" });
-  const front = useRef<HTMLDivElement>(null);
-  const back = useRef<HTMLDivElement>(null);
-  const corner = useRef<Point | null>(null);
+  // Where a flight is going, and which item the open menu is on.
+  const [bound, setBound] = useState<Mode | null>(null);
+  const [menuAt, setMenuAt] = useState<string | null>(null);
+  const origin = useRef<Mode>("2d");
   const cancel = useRef(() => {});
-  const openRef = useRef(open);
-  // A turn is being driven from here, by a pull or the switch: the change of
-  // route that comes with it needs no turn of its own.
-  const driven = useRef(false);
-  const held = useRef<{ start: Point; last: Point } | null>(null);
+  const pathRef = useRef(pathname);
 
   const mode: Mode = onExplore ? "3d" : cli ? "cli" : "2d";
-  // On the 2D page it also shows through the turned-up corner.
-  const shown = mode !== "cli" || open || moving !== null;
+  const flying = phase !== "rest";
 
-  const lay = useCallback((point: Point) => {
-    corner.current = point;
-    const fold = foldAt(point, openRef.current);
-    if (front.current) front.current.style.clipPath = fold.sheet;
-    if (back.current) back.current.style.clipPath = fold.flap;
-  }, []);
-
-  const settle = useCallback((isOpen: boolean) => {
+  const settle = useCallback(() => {
     cancel.current();
-    driven.current = false;
-    const turned = openRef.current !== isOpen;
-    openRef.current = isOpen;
-    if (turned) {
-      // The other page's corner curls up once this one has been turned.
-      lay(flatCorner(isOpen));
-      cancel.current = afterPaint(() => lay(restingCorner(isOpen)));
-    } else lay(restingCorner(isOpen));
-    setOpen(isOpen);
-    setMoving(null);
+    travel.end();
     setView({ target: null });
-  }, [lay]);
+    setBound(null);
+  }, [travel]);
 
-  // Turns the page right over, or lays it back down, from wherever it is.
-  const carry = useCallback((isOpen: boolean, done: () => void) => {
+  // Sets down on a view: its page is already filling the window.
+  const landOn = useCallback((next: Mode) => {
+    if (next !== "3d") home.call(next);
+    else if (pathRef.current !== "/explore") return router.push("/explore");
     cancel.current();
-    if (prefersStill()) return done();
-    const from = openRef.current;
-    setMoving(from ? "out" : "in");
-    cancel.current = turn(
-      corner.current ?? restingCorner(from),
-      isOpen === from ? restingCorner(from) : turnedCorner(from),
-      isOpen === from ? TURN_MS / 2 : TURN_MS,
-      lay,
-      done,
-    );
-  }, [lay]);
+    cancel.current = afterPaint(settle);
+  }, [router, settle]);
 
-  // Open it over the page below, and only then change route.
-  const carryIn = () => {
-    driven.current = true;
-    setView({ target: "3d" });
-    carry(true, () => {
-      // Held there, and busy, until the route arrives.
-      if (pathRef.current === "/explore") settle(true);
-      else router.push("/explore");
-    });
-  };
+  // What a flight waits for, up in the cloud, before it comes down: the home
+  // page, mounted and drawn, if that is not where it set off from.
+  const gateFor = useCallback((next: Mode, at: number) => {
+    let asked = pathRef.current === "/";
+    let smooth = 0;
+    let waited = 0;
+    const fresh = !asked;
+    return {
+      at,
+      ready: (dt: number) => {
+        if (next === "3d") return true;
+        if (!asked) router.push(next === "cli" ? "/#cli" : "/", { scroll: false });
+        asked = true;
+        if (pathRef.current !== "/" || !document.querySelector("#main-content")) return false;
+        smooth = dt < 24 ? smooth + 1 : 0;
+        waited += dt;
+        return !fresh || smooth > 3 || waited > 900;
+      },
+    };
+  }, [router]);
 
-  const pathRef = useRef(pathname);
+  const takeOff = useCallback((from: Mode) => {
+    cancel.current();
+    origin.current = from;
+    travel.begin(from);
+  }, [travel]);
+
+  const flyFrom = useCallback((from: Mode, next: Mode) => {
+    setView({ target: next });
+    setBound(next);
+    takeOff(from);
+    travel.flyTo(from, next, () => landOn(next), gateFor(next, 0.48));
+  }, [gateFor, landOn, takeOff, travel]);
+
   useLayoutEffect(() => {
     const from = pathRef.current;
     pathRef.current = pathname;
     if (from === pathname) return;
-    if (onExplore) {
-      setMounted(true);
-      settle(true);
-    } else if (!onHome) settle(false);
-    else if (from === "/explore" && openRef.current && !driven.current) {
-      // The home page is under the sheet now: give it a moment to draw
-      // itself, then fold the sheet off it.
-      setMoving("out");
-      cancel.current = onceQuiet(() => carry(false, () => settle(false)));
-    }
-  }, [pathname, onExplore, onHome, carry, settle]);
-
-  useLayoutEffect(() => {
-    lay(restingCorner(openRef.current));
-    const onResize = () => { if (!driven.current) lay(restingCorner(openRef.current)); };
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      cancel.current();
-    };
-  }, [lay]);
+    setMenuAt(null);
+    if (onExplore) setMounted(true);
+    if (travel.phaseRef.current !== "rest") {
+      // Landed on the climb, or left the map for some other page.
+      if (!onHome) settle();
+    } else if (from === "/explore" && onHome && !prefersStill()) {
+      // Back, or a link: the site is there already, so travel to it.
+      flyFrom("3d", window.location.hash === "#cli" ? "cli" : "2d");
+    } else setView({ target: null });
+  }, [pathname, onExplore, onHome, travel, settle, flyFrom]);
+  useEffect(() => () => cancel.current(), []);
   useEffect(() => setView({ landed: true }), []);
 
-  // Have the next page's code in hand, so no turn waits on the network.
+  // Have the next page's code in hand, so no flight waits on the network.
   useEffect(() => {
     if (onHome) router.prefetch("/explore");
     if (onExplore) router.prefetch("/");
   }, [router, onHome, onExplore]);
 
-  const select = (next: Mode) => {
-    if (next === (target ?? mode)) return;
-    if (mode !== "3d" && next !== "3d") {
-      if (target !== "3d") turnHome(next);
-      return;
+  const menuOpen = menuAt !== null && !flying;
+  const toggleMenu = () => {
+    if (menuOpen || flying || target) return setMenuAt(null);
+    // Close goes exactly where this view's Menu button is, so it is measured
+    // now, before the page it is on shrinks.
+    const page = { cli: ".cli-site-mode", "2d": ".gui-chrome-layer", "3d": ".view-sheet" }[mode];
+    const at = document.querySelector(`${page} [data-menu-button]`)?.getBoundingClientRect();
+    if (at) {
+      const root = document.documentElement.style;
+      root.setProperty("--menu-close-top", `${at.top}px`);
+      root.setProperty("--menu-close-right", `${window.innerWidth - at.right}px`);
+      root.setProperty("--menu-close-width", `${at.width}px`);
+      root.setProperty("--menu-close-height", `${at.height}px`);
     }
-    // One sheet at a time.
-    if (target) return;
-    if (next === "3d") return carryIn();
-    setView({ target: next });
-    router.push(next === "cli" ? "/#cli" : "/", { scroll: false });
+    setMenuAt(currentItem(mode));
   };
 
-  const release = (at: Point) => {
-    const grip = held.current;
-    if (!grip) return;
-    held.current = null;
-    const through = pulledThrough(open, grip.start, at);
-    const toOpen = through ? !open : open;
-    if (toOpen) return carryIn();
-    setView({ target: "2d" });
-    carry(false, () => settle(false));
+  const select = (next: Mode) => {
+    if (menuOpen) {
+      // Let the page come back up to full size before it is flown away from.
+      setMenuAt(null);
+      if (next !== mode) window.setTimeout(() => ask.current.select(next), prefersStill() ? 0 : 420);
+      return;
+    }
+    if (travel.phaseRef.current !== "rest" || target || next === mode) return;
+    if (!prefersStill()) return flyFrom(mode, next);
+    if (next !== "3d" && mode !== "3d") return home.call(next);
+    router.push(next === "3d" ? "/explore" : next === "cli" ? "/#cli" : "/", { scroll: false });
   };
+
+  // The page shrinks, whole, to make the menu room.
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    const root = document.documentElement;
+    const fit = () => {
+      const tall = window.innerWidth < 768;
+      // Phones list the items in two columns; wider windows, along one line.
+      const top = tall ? 24 + Math.ceil(itemCount(mode) / 2) * 42 + 58 : 182;
+      const bottom = tall ? 74 : 30;
+      const scale = (window.innerHeight - top - bottom) / window.innerHeight;
+      root.style.setProperty("--menu-scale", scale.toFixed(4));
+      // The edges of the page as shrunk, which the menu lines up with.
+      root.style.setProperty("--menu-inset", `${((window.innerWidth * (1 - scale)) / 2).toFixed(1)}px`);
+      root.style.setProperty("--menu-width", `${(window.innerWidth * scale).toFixed(1)}px`);
+      root.style.setProperty("--menu-height", `${(window.innerHeight * scale).toFixed(1)}px`);
+      root.style.setProperty("--menu-top", `${top}px`);
+    };
+    fit();
+    root.dataset.menu = mode;
+    window.addEventListener("resize", fit);
+    return () => {
+      delete root.dataset.menu;
+      window.removeEventListener("resize", fit);
+    };
+  }, [menuOpen, mode]);
+
+  const ask = useRef({ toggleMenu, select });
+  ask.current = { toggleMenu, select };
+  useEffect(() => {
+    const offs = [menu.on(() => ask.current.toggleMenu()), travelTo.on((next) => ask.current.select(next))];
+    return () => offs.forEach((off) => off());
+  }, []);
 
   const reach = (next: Mode) => {
     if (next === "3d" && onHome && canPreload()) setMounted(true);
   };
+
+  const { warm: warmMap } = travel;
+  useEffect(() => {
+    // The map's shader compiles while nothing is moving.
+    if (terminal || onExplore) warmMap();
+  }, [terminal, onExplore, warmMap]);
 
   useEffect(() => {
     // Last in line: the site first, then the terminal, then this.
@@ -189,58 +202,32 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
     return () => window.clearTimeout(timer);
   }, [mounted, onHome, terminal]);
 
-  const handle = mode === "3d" || open ? "ear" : mode === "2d" ? "tip" : null;
-  const resting = moving === null;
   return (
     <>
-      <div ref={front} className={`view-sheet${shown && (onHome || onExplore || moving) ? " is-shown" : ""}${resting ? " is-corner-preview" : ""}`} inert={!onExplore} style={firstClip}>
-        {/* Folding away it holds its last frame, so the page below gets the GPU. */}
-        {mounted && <ExploreClient projects={projects} shown={onExplore || moving === "in"} active={onExplore} />}
+      <div className={`view-sheet${onExplore || flying ? " is-shown" : ""}`} inert={!onExplore || flying || menuOpen}>
+        {/* In flight it holds its last frame, so the map gets the GPU. */}
+        {mounted && <ExploreClient projects={projects} shown={onExplore && !flying} active={onExplore} />}
       </div>
-      <div
-        ref={back}
-        className={`page-fold-back over-sheet${open ? " is-scene" : " from-bottom"}${resting ? " is-corner-preview" : ""}${(onHome || onExplore) && (handle || !resting) ? "" : " is-gone"}`}
-        // Nothing of it shows until it is first laid out.
-        style={{ clipPath: "polygon(0 0, 0 0, 0 0)" }}
-        aria-hidden="true"
-      ><span /></div>
-      {(onHome || onExplore) && handle && (
-        <button
-          type="button"
-          className={`sheet-handle is-${handle}`}
-          aria-label={handle === "ear" ? "Fold the 3D climb away to the 2D site" : "Fold the 3D climb out over the site"}
-          title={handle === "ear" ? "Pull or click for the 2D site" : "Pull or click for the 3D climb"}
-          onClick={(event) => { if (event.detail === 0) select(handle === "ear" ? "2d" : "3d"); }}
-          onPointerEnter={() => {
-            if (handle === "tip") reach("3d");
-            if (resting && !target) lay(restingCorner(open, 78));
+      <canvas ref={travel.canvas} className="world-map" aria-hidden="true" />
+      {phase === "flying" && (
+        // Pressing anywhere hurries the rest of the flight along.
+        <div className="travel-sky" onPointerDown={travel.skip}>
+          {bound && <p className="travel-bound" role="status">{ISLAND[bound]}</p>}
+        </div>
+      )}
+      {(onHome || onExplore) && <div className={`menu-stage is-${mode}${menuOpen ? " is-open" : ""}`} aria-hidden="true" />}
+      {menuOpen && (
+        <MenuPanel
+          mode={mode}
+          current={menuAt}
+          onPick={(id) => {
+            goToItem(mode, id);
+            setMenuAt(null);
           }}
-          onPointerLeave={() => { if (resting && !target) lay(restingCorner(open)); }}
-          onPointerDown={(event) => {
-            if (target || !resting) return;
-            event.currentTarget.setPointerCapture(event.pointerId);
-            const point = { x: event.clientX, y: event.clientY };
-            held.current = { start: point, last: point };
-            driven.current = true;
-            // Busy, but not yet headed anywhere else.
-            setView({ target: mode });
-            setMoving(open ? "out" : "in");
-            // The site has to be there for the sheet to be lifted off it.
-            if (open) router.push("/", { scroll: false });
-            lay(point);
-          }}
-          onPointerMove={(event) => {
-            if (!held.current) return;
-            held.current.last = { x: event.clientX, y: event.clientY };
-            lay(held.current.last);
-          }}
-          onPointerUp={(event) => release({ x: event.clientX, y: event.clientY })}
-          onPointerCancel={() => { if (held.current) release(held.current.last); }}
-          onLostPointerCapture={() => { if (held.current) release(held.current.last); }}
-          onDragStart={(event) => event.preventDefault()}
+          onClose={() => setMenuAt(null)}
         />
       )}
-      {(onHome || onExplore) && <ModeSwitch value={target ?? mode} onSelect={select} onReach={reach} />}
+      {(onHome || onExplore) && <ModeSwitch value={target ?? mode} onSelect={select} onReach={reach} overMenu={menuOpen} />}
     </>
   );
 }
