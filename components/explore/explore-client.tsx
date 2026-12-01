@@ -5,7 +5,8 @@ import type { RefObject } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowDown, ArrowLeft, ArrowUpRight, Moon, Sun } from "lucide-react";
+import { ArrowDown, ArrowUpRight, Moon, Sun } from "lucide-react";
+import { ExploreLoader } from "./loader";
 import { CHAPTERS, LEG_METRES, STATIONS } from "./world";
 import type { Chapter, ExploreProject } from "./world";
 import { panelFor } from "./content";
@@ -30,30 +31,13 @@ function chapterLabel(chapter: Chapter) {
   return chapter.kind === "intro" ? "Valley" : STATIONS.find((s) => s.id === chapter.id)!.name;
 }
 
-function useCountUp(done: boolean) {
-  const [n, setN] = useState(0);
-  const value = useRef(0);
-  useEffect(() => {
-    let frame = 0;
-    const start = performance.now();
-    const tick = (now: number) => {
-      // Creep toward 90 while loading; run to 100 once the scene is up.
-      const t = (now - start) / 1000;
-      const next = done ? Math.min(100, value.current + 4) : Math.min(90, Math.round(90 * (1 - Math.exp(-t * 1.5))));
-      if (next !== value.current) {
-        value.current = next;
-        setN(next);
-      }
-      // Stop once the count is complete, rather than ticking forever.
-      if (next < 100) frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [done]);
-  return n;
-}
-
-export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
+export function ExploreClient({ projects, shown, active: current }: {
+  projects: ExploreProject[];
+  /** On screen, if only partly: the sheet may still be turning. */
+  shown: boolean;
+  /** The page the reader is on. */
+  active: boolean;
+}) {
   const panels = useMemo(() => CHAPTERS.map((c) => panelFor(c, projects)), [projects]);
   const root = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -65,8 +49,8 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
   const [ready, setReady] = useState(false);
   const [night, setNight] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
-  const count = useCountUp(ready);
-  const loaded = ready && count >= 100;
+  const [built, setBuilt] = useState(0);
+  const loaded = ready;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -79,8 +63,13 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
   }, []);
 
   useEffect(() => {
-    if (loaded) scroller.current?.focus({ preventScroll: true });
-  }, [loaded]);
+    if (loaded && current) scroller.current?.focus({ preventScroll: true });
+  }, [loaded, current]);
+
+  // A flag left under the pointer must not keep its cursor on the next page.
+  useEffect(() => {
+    if (!current) document.body.style.cursor = "";
+  }, [current]);
 
   const onReady = useCallback(() => setReady(true), []);
 
@@ -106,6 +95,7 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
 
   // The intro cue waits until the camera has actually arrived.
   useEffect(() => {
+    if (!current) return;
     let frame = 0;
     const tick = () => {
       const stop = Math.round(progress.current);
@@ -120,7 +110,7 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [current]);
 
   const jump = useCallback((index: number) => {
     const el = scroller.current;
@@ -146,6 +136,9 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
         night={night}
         reducedMotion={reducedMotion}
         playhead={playhead as RefObject<number>}
+        visible={current}
+        shown={shown}
+        onProgress={setBuilt}
         onReady={onReady}
         eventRoot={root}
       />
@@ -221,7 +214,6 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
           <button type="button" className="xp-round" onClick={toggleNight} aria-label={night ? "Climb by day" : "Climb by night"}>
             {night ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
           </button>
-          <Link href="/" className="xp-pill"><ArrowLeft size={14} aria-hidden="true" /> 2D site</Link>
         </div>
       </header>
 
@@ -242,9 +234,8 @@ export function ExploreClient({ projects }: { projects: ExploreProject[] }) {
 
       <AnimatePresence>
         {!loaded && (
-          <motion.div className="xp-loader" exit={{ opacity: 0, transition: { duration: 1, ease } }}>
-            <p className="xp-loader-n">{String(count).padStart(3, "0")}</p>
-            <p>Surveying the range</p>
+          <motion.div className="xp-loader" exit={{ opacity: 0, transition: { duration: 0.9, delay: 0.35, ease } }}>
+            <ExploreLoader progress={built} />
           </motion.div>
         )}
       </AnimatePresence>

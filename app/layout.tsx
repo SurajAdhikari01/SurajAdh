@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from 'next'
 import { Analytics } from '@vercel/analytics/next'
 import { siteDescription, siteName, siteTitle, siteUrl } from '@/lib/site'
 import './globals.css'
+import { ExploreHost } from '@/components/explore/explore-host'
+import { getGitHubShowcase } from '@/lib/github'
 import { MotionPreferences } from '@/components/motion-preferences'
 
 export const metadata: Metadata = {
@@ -79,11 +81,22 @@ export const viewport: Viewport = {
   colorScheme: 'dark light',
 }
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode
 }>) {
+  const github = await getGitHubShowcase()
+  // Every project is a prayer flag at Camp II.
+  const climbProjects = github.repositories.map((repo) => ({
+    name: repo.name,
+    url: repo.html_url,
+    homepage: repo.homepage,
+    language: repo.language,
+    description: repo.description,
+    stars: repo.stargazers_count,
+    forks: repo.forks_count,
+  }))
   return (
     <html lang="en" className="bg-background" suppressHydrationWarning>
       <head>
@@ -95,7 +108,10 @@ export default function RootLayout({
         />
       </head>
       <body className="font-sans antialiased">
-        <MotionPreferences>{children}</MotionPreferences>
+        <MotionPreferences>
+          {children}
+          <ExploreHost projects={climbProjects} />
+        </MotionPreferences>
         {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
     </html>

@@ -1,59 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import Link from "next/link";
-import { Mountain, Moon, Sun } from "lucide-react";
-import { PortfolioTerminal, type TerminalProject } from "@/components/portfolio-terminal";
+import { Moon, Sun } from "lucide-react";
+import dynamic from "next/dynamic";
+import type { TerminalProject } from "@/components/portfolio-terminal";
+import { TURN_MS, afterPaint, flatCorner, foldAt, prefersStill, pulledThrough, restingCorner, turn, turnedCorner, type Fold, type Point } from "@/lib/page-fold";
+import { getView, onHomeTurn, setView } from "@/lib/view";
 
-type Point = { x: number; y: number };
-type PeelState = { page: string; back: string; source: "gui" | "cli" };
-
-function clipPolygon(points: Point[], a: number, b: number, c: number, keepLess: boolean) {
-  const inside = (point: Point) => keepLess ? a * point.x + b * point.y <= c : a * point.x + b * point.y >= c;
-  const output: Point[] = [];
-  points.forEach((current, index) => {
-    const previous = points[(index + points.length - 1) % points.length];
-    const currentInside = inside(current);
-    const previousInside = inside(previous);
-    if (currentInside !== previousInside) {
-      const dx = current.x - previous.x;
-      const dy = current.y - previous.y;
-      const divisor = a * dx + b * dy;
-      const t = divisor ? (c - a * previous.x - b * previous.y) / divisor : 0;
-      output.push({ x: previous.x + t * dx, y: previous.y + t * dy });
-    }
-    if (currentInside) output.push(current);
-  });
-  return output;
-}
-
-function polygonCss(points: Point[]) {
-  if (points.length < 3) return "polygon(0 0, 0 0, 0 0)";
-  return `polygon(${points.map(({ x, y }) => `${x.toFixed(3)}px ${y.toFixed(3)}px`).join(", ")})`;
-}
-
-function foldAt(pointer: Point, source: "gui" | "cli"): PeelState {
-  const width = window.innerWidth;
-  const height = window.innerHeight;
-  const corner = { x: width, y: 0 };
-  const point = {
-    x: Math.min(width - 1, Math.max(-width * 2.5, pointer.x)),
-    y: Math.min(height * 2.5, Math.max(1, pointer.y)),
-  };
-  const a = corner.x - point.x;
-  const b = -point.y;
-  const c = (corner.x * corner.x - point.x * point.x - point.y * point.y) / 2;
-  const rectangle = [{ x: 0, y: 0 }, { x: width, y: 0 }, { x: width, y: height }, { x: 0, y: height }];
-  const page = clipPolygon(rectangle, a, b, c, true);
-  const lifted = clipPolygon(rectangle, a, b, c, false);
-  const denominator = a * a + b * b || 1;
-  const back = lifted.map((vertex) => {
-    const distance = (a * vertex.x + b * vertex.y - c) / denominator;
-    return { x: vertex.x - 2 * a * distance, y: vertex.y - 2 * b * distance };
-  });
-  return { page: polygonCss(page), back: polygonCss(back), source };
-}
+const loadTerminal = () => import("@/components/portfolio-terminal").then((m) => m.PortfolioTerminal);
+const PortfolioTerminal = dynamic(loadTerminal, { ssr: false });
 
 const navItems = [
   { label: "Home", href: "#home" },
@@ -67,11 +23,15 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeSection, setActiveSection] = useState("home");
   const [cliMode, setCliMode] = useState(false);
-  const [peel, setPeel] = useState<PeelState | null>(null);
-  const [cornerPreview, setCornerPreview] = useState<PeelState | null>(null);
+  // The site is a sheet over the terminal, always folded somewhere between
+  // its dog-ear and turned right over. `turning` is while it is on the move.
+  const [fold, setFold] = useState<Fold | null>(null);
+  const [turning, setTurning] = useState(false);
+  const [terminal, setTerminal] = useState(false);
+  const cornerRef = useRef<Point | null>(null);
+  const cancelTurnRef = useRef(() => {});
   const pointerStartRef = useRef<Point | null>(null);
   const lastPointerRef = useRef<Point | null>(null);
-  const animationRef = useRef<number | null>(null);
   const [showHint, setShowHint] = useState(false);
   const pulledRef = useRef(false);
   const cancelHintRef = useRef<(() => void) | null>(null);
@@ -85,17 +45,71 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     try { localStorage.setItem("suraj-pulled", "1"); } catch { /* Optional. */ }
   };
 
+  // With the site lying open its top right corner is folded; in the terminal
+  // it is the terminal's bottom left, with the site showing underneath.
+  const placeCorner = (point: Point, open = !cliMode) => {
+    cornerRef.current = point;
+    setFold(foldAt(point, open));
+  };
+
   const setMode = (nextCliMode: boolean) => {
+    if (nextCliMode) {
+      markPulled();
+      setTerminal(true);
+    }
+    setMenuOpen(false);
+    setTurning(false);
+    placeCorner(flatCorner(!nextCliMode), !nextCliMode);
+    setCliMode(nextCliMode);
+    setView({ cli: nextCliMode, ...(getView().target === "3d" ? {} : { target: null }) });
+    if (!nextCliMode) setIsDark(document.documentElement.classList.contains("dark"));
+    // The address keeps the mode, so reload, Back and links land on it.
+    const { hash, pathname, search } = window.location;
+    if (nextCliMode !== (hash === "#cli")) {
+      window.history.replaceState(window.history.state, "", nextCliMode ? "#cli" : pathname + search);
+    }
+  };
+
+  // Turns the page the rest of the way to a mode, from wherever it is.
+  const turnTo = (nextCliMode: boolean) => {
+    cancelTurnRef.current();
     markPulled();
     setMenuOpen(false);
-    setCornerPreview(foldAt(
-      { x: window.innerWidth - 38, y: 38 },
-      nextCliMode ? "cli" : "gui",
-    ));
-    setPeel(null);
-    setCliMode(nextCliMode);
-    if (!nextCliMode) setIsDark(document.documentElement.classList.contains("dark"));
+    if (prefersStill()) return setMode(nextCliMode);
+    if (nextCliMode) setTerminal(true);
+    setView({ target: nextCliMode ? "cli" : "2d" });
+    setTurning(true);
+    cancelTurnRef.current = turn(
+      cornerRef.current ?? restingCorner(!cliMode),
+      // Turned right over, or laid back down.
+      nextCliMode === cliMode ? restingCorner(!cliMode) : turnedCorner(!cliMode),
+      nextCliMode === cliMode ? TURN_MS / 2 : TURN_MS,
+      (point) => placeCorner(point),
+      () => (nextCliMode === cliMode ? rest() : setMode(nextCliMode)),
+    );
   };
+  const rest = () => {
+    setTurning(false);
+    setView({ target: null });
+  };
+  const turnToRef = useRef(turnTo);
+  turnToRef.current = turnTo;
+
+  // Coming back to /#cli from the climb opens the terminal before the page
+  // paints. A fresh load always rests on the site.
+  useLayoutEffect(() => {
+    const openFromHash = () => { if (window.location.hash === "#cli") setMode(true); };
+    setView({ cli: false });
+    if (getView().landed) openFromHash();
+    else setMode(false);
+    const release = onHomeTurn((mode) => turnToRef.current(mode === "cli"));
+    window.addEventListener("hashchange", openFromHash);
+    return () => {
+      release();
+      window.removeEventListener("hashchange", openFromHash);
+    };
+    // setMode only uses refs and state setters.
+  }, []);
 
   useEffect(() => {
     let saved: string | null = null;
@@ -109,7 +123,7 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setMode(!cliMode);
+        if (getView().target !== "3d") turnToRef.current(!cliMode);
       }
       if (event.key === "Escape") setMenuOpen(false);
     };
@@ -148,50 +162,44 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     };
   }, []);
 
-  useEffect(() => () => {
-    if (animationRef.current) window.cancelAnimationFrame(animationRef.current);
+  useEffect(() => () => cancelTurnRef.current(), []);
+
+  // Once the site has loaded and settled, the terminal; the climb follows it.
+  useEffect(() => {
+    let timer = 0;
+    const settle = () => {
+      timer = window.setTimeout(() => {
+        setTerminal(true);
+        void loadTerminal().then(() => setView({ terminal: true }));
+      }, 900);
+    };
+    if (document.readyState === "complete") settle();
+    else window.addEventListener("load", settle, { once: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("load", settle);
+    };
   }, []);
 
-  useEffect(() => {
-    const fold = peel ?? cornerPreview;
-    const surfaces = fold?.source === "cli"
-      ? [document.querySelector<HTMLElement>(".cli-site-mode")]
-      : [document.querySelector<HTMLElement>("#main-content"), document.querySelector<HTMLElement>(".gui-chrome-layer")];
-    if (!fold) return;
+  useLayoutEffect(() => {
+    const surfaces = [document.querySelector<HTMLElement>("#main-content"), document.querySelector<HTMLElement>(".gui-chrome-layer")];
     surfaces.forEach((surface) => {
-      if (!surface) return;
-      surface.style.clipPath = fold.page;
-      surface.classList.add("is-page-turning");
-      if (!peel) surface.classList.add("is-corner-preview");
+      if (!surface || !fold) return;
+      surface.style.clipPath = fold.sheet;
+      surface.classList.toggle("is-page-turning", turning);
+      surface.classList.toggle("is-corner-preview", !turning);
+      surface.inert = cliMode;
     });
-    return () => {
-      surfaces.forEach((surface) => {
-        if (!surface) return;
-        surface.style.clipPath = "";
-        surface.classList.remove("is-page-turning");
-        surface.classList.remove("is-corner-preview");
-      });
-    };
-  }, [peel, cornerPreview]);
+  }, [fold, turning, cliMode]);
 
   useEffect(() => {
-    const resetCorner = () => setCornerPreview(foldAt(
-      { x: window.innerWidth - 38, y: 38 },
-      cliMode ? "cli" : "gui",
-    ));
-    setCornerPreview(foldAt(
-      { x: window.innerWidth - 1, y: 1 },
-      cliMode ? "cli" : "gui",
-    ));
-    let settleFrame = 0;
-    const revealFrame = window.requestAnimationFrame(() => {
-      settleFrame = window.requestAnimationFrame(resetCorner);
-    });
-    window.addEventListener("resize", resetCorner);
+    // This page's corner curls up once the other has been turned.
+    const cancel = afterPaint(() => { if (!pointerStartRef.current) placeCorner(restingCorner(!cliMode)); });
+    const onResize = () => { if (!pointerStartRef.current) placeCorner(restingCorner(!cliMode)); };
+    window.addEventListener("resize", onResize);
     return () => {
-      window.cancelAnimationFrame(revealFrame);
-      window.cancelAnimationFrame(settleFrame);
-      window.removeEventListener("resize", resetCorner);
+      cancel();
+      window.removeEventListener("resize", onResize);
     };
   }, [cliMode]);
 
@@ -206,11 +214,11 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     const atTop = () => (scrollRoot?.scrollTop ?? 0) < 60;
     const timers: number[] = [];
     cancelHintRef.current = () => timers.forEach((id) => window.clearTimeout(id));
-    const rest = () => setCornerPreview(foldAt({ x: window.innerWidth - 38, y: 38 }, "gui"));
+    const unpeek = () => { if (!pulledRef.current) placeCorner(restingCorner(true)); };
     const nudge = () => {
       if (seen || pulledRef.current || pointerStartRef.current || !atTop() || reduce) return;
-      setCornerPreview(foldAt({ x: window.innerWidth - 96, y: 96 }, "gui"));
-      timers.push(window.setTimeout(rest, 700));
+      placeCorner(restingCorner(true, 56));
+      timers.push(window.setTimeout(unpeek, 700));
     };
     timers.push(window.setTimeout(() => { if (!pulledRef.current) setShowHint(atTop()); }, 1200));
     timers.push(window.setTimeout(nudge, 2200));
@@ -226,22 +234,6 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     };
   }, [cliMode]);
 
-  const animateFold = (from: Point, to: Point, source: "gui" | "cli", complete: boolean) => {
-    if (animationRef.current) window.cancelAnimationFrame(animationRef.current);
-    const started = performance.now();
-    const duration = complete ? 920 : 460;
-    const frame = (now: number) => {
-      const linear = Math.min(1, (now - started) / duration);
-      const eased = 1 - Math.pow(1 - linear, 3);
-      const point = { x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased };
-      setPeel(foldAt(point, source));
-      if (linear < 1) animationRef.current = window.requestAnimationFrame(frame);
-      else if (complete) setMode(source === "gui");
-      else setPeel(null);
-    };
-    animationRef.current = window.requestAnimationFrame(frame);
-  };
-
   // A pull commits once it clears a small distance from the corner, however
   // the gesture ends: release, cancel or lost capture. Browsers can cancel a
   // real mouse drag (native drag or selection), which used to snap it back.
@@ -250,18 +242,8 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     if (!start) return;
     pointerStartRef.current = null;
     lastPointerRef.current = null;
-    const gestureDistance = Math.hypot(current.x - start.x, current.y - start.y);
-    const cornerDistance = Math.hypot(window.innerWidth - current.x, current.y);
-    const completes = gestureDistance < 8 || cornerDistance > Math.max(56, Math.min(window.innerWidth, window.innerHeight) * .07);
-    const diagonal = Math.hypot(window.innerWidth, window.innerHeight);
-    animateFold(
-      current,
-      completes
-        ? { x: window.innerWidth - diagonal * 2.15, y: diagonal * 2.15 }
-        : { x: window.innerWidth - 1, y: 1 },
-      cliMode ? "cli" : "gui",
-      completes,
-    );
+    const completes = pulledThrough(!cliMode, start, current);
+    turnTo(completes ? !cliMode : cliMode);
   };
 
   useEffect(() => {
@@ -283,37 +265,33 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
     <>
       <motion.button
         type="button"
-        className={`mode-corner-pull${cliMode ? " is-cli" : ""}${peel ? " is-peeling" : ""}`}
-        onClick={(event) => { if (event.detail === 0) setMode(!cliMode); }}
-        aria-label={cliMode ? "Pull to switch to the graphical portfolio" : "Pull to switch to the command-line portfolio"}
-        title={`Pull or click for ${cliMode ? "GUI" : "CLI"}`}
+        className={`mode-corner-pull${cliMode ? " is-cli" : ""}`}
+        onClick={(event) => { if (event.detail === 0) turnTo(!cliMode); }}
+        aria-label={cliMode ? "Fold the 2D site back over the terminal" : "Fold the page away to the terminal"}
+        title={cliMode ? "Pull or click for the 2D site" : "Pull or click for the terminal"}
         onPointerEnter={() => {
           setShowHint(false);
-          if (!pointerStartRef.current) setCornerPreview(foldAt(
-            { x: window.innerWidth - 118, y: 118 },
-            cliMode ? "cli" : "gui",
-          ));
+          setTerminal(true);
+          if (!turning) placeCorner(restingCorner(!cliMode, 78));
         }}
         onPointerLeave={() => {
-          if (!pointerStartRef.current) setCornerPreview(foldAt(
-            { x: window.innerWidth - 38, y: 38 },
-            cliMode ? "cli" : "gui",
-          ));
+          if (!turning) placeCorner(restingCorner(!cliMode));
         }}
         onPointerDown={(event) => {
           markPulled();
-          if (animationRef.current) window.cancelAnimationFrame(animationRef.current);
+          cancelTurnRef.current();
           event.currentTarget.setPointerCapture(event.pointerId);
           pointerStartRef.current = { x: event.clientX, y: event.clientY };
           lastPointerRef.current = pointerStartRef.current;
           setMenuOpen(false);
-          setPeel(foldAt({ x: event.clientX, y: event.clientY }, cliMode ? "cli" : "gui"));
+          setTurning(true);
+          placeCorner(pointerStartRef.current);
         }}
         onPointerMove={(event) => {
           if (!pointerStartRef.current) return;
           const current = { x: event.clientX, y: event.clientY };
           lastPointerRef.current = current;
-          setPeel(foldAt(current, cliMode ? "cli" : "gui"));
+          placeCorner(current);
         }}
         onPointerUp={(event) => {
           releaseFold({ x: event.clientX, y: event.clientY });
@@ -330,7 +308,7 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
       </motion.button>
 
       <AnimatePresence>
-        {showHint && !cliMode && (
+        {showHint && !cliMode && !menuOpen && (
           <motion.p
             className="pull-hint"
             aria-hidden="true"
@@ -348,20 +326,12 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
         )}
       </AnimatePresence>
 
-      {(peel ?? cornerPreview) && (
-        <div
-          className={`page-fold-back from-${(peel ?? cornerPreview)!.source}${peel ? "" : " is-corner-preview"}`}
-          style={{ clipPath: (peel ?? cornerPreview)!.back }}
-          aria-hidden="true"
-        ><span /></div>
+      {fold && (
+        <div className={`page-fold-back${cliMode ? " from-bottom" : ""}${turning ? "" : " is-corner-preview"}`} style={{ clipPath: fold.flap }} aria-hidden="true"><span /></div>
       )}
 
-      {(!cliMode || peel?.source === "cli") && (
-        <div className="gui-chrome-layer">
+      <div className="gui-chrome-layer">
           <div className="site-controls">
-            <Link href="/explore" className="control-button explore-control" aria-label="Explore the portfolio in 3D">
-              <Mountain size={16} aria-hidden="true" /><span>3D</span>
-            </Link>
             <button type="button" className="control-button theme-control" onClick={toggleTheme} aria-label={isDark ? "Use light theme" : "Use dark theme"}>
               {isDark ? <Sun size={17} aria-hidden="true" /> : <Moon size={17} aria-hidden="true" />}
             </button>
@@ -382,8 +352,7 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
               <i className="menu-symbol" aria-hidden="true"><b /><b /></i>
             </button>
           </div>
-        </div>
-      )}
+      </div>
 
       <AnimatePresence>
         {menuOpen && (
@@ -447,10 +416,10 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
         )}
       </AnimatePresence>
 
-      {(cliMode || cornerPreview?.source === "gui" || peel?.source === "gui") && (
-          <main className={`cli-site-mode${!cliMode ? " is-preview" : ""}`}>
-            <PortfolioTerminal projects={projects} autoFocus={cliMode} onExit={() => setMode(false)} />
-          </main>
+      {fold && (
+        <section className="cli-site-mode" aria-label="Terminal" inert={!cliMode}>
+          {terminal && <PortfolioTerminal projects={projects} autoFocus={cliMode} onExit={() => turnToRef.current(false)} />}
+        </section>
       )}
     </>
   );

@@ -1,6 +1,7 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { RefObject } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Line, PerformanceMonitor, Sky, Stars } from "@react-three/drei";
@@ -27,6 +28,7 @@ import {
 } from "./world";
 import type { Chapter, ExploreProject, Inscription, Shot } from "./world";
 import { panelFor } from "./content";
+import { getView } from "@/lib/view";
 import { FAR_RED, farSize, graniteTexture, cliffTexture, inscriptionSize, paintArch, paintBanner, paintFar, paintFlag, paintOnRock, paintSnow, paintStoneLetters } from "./painter";
 
 type Props = {
@@ -38,6 +40,12 @@ type Props = {
   reducedMotion: boolean;
   /** Where the camera actually is, in chapters; it trails the scroll. */
   playhead: RefObject<number>;
+  /** Off screen the scene is built in idle moments, then stops drawing. */
+  visible: boolean;
+  /** On screen at all, as it is while its sheet is being turned. */
+  shown: boolean;
+  /** How much of what the first view needs is built, 0 to 1. */
+  onProgress: (built: number) => void;
   onReady: () => void;
   /** The element pointer events come from: the page sits over the canvas. */
   eventRoot?: RefObject<HTMLElement | null>;
@@ -247,6 +255,27 @@ function whenIdle(cb: () => void, timeout = 300) {
   return () => window.clearTimeout(id);
 }
 
+// Out of sight, work also waits for any page turn to finish first.
+function whenSettled(cb: () => void) {
+  let cancel = () => {};
+  const attempt = () => {
+    if (!getView().target) return cb();
+    const id = window.setTimeout(wait, 250);
+    cancel = () => window.clearTimeout(id);
+  };
+  const wait = () => { cancel = whenIdle(attempt, 3000); };
+  wait();
+  return () => cancel();
+}
+
+// The next piece of building work: straight after a paint while someone is
+// watching the loader, or only in spare moments behind another page.
+function soon(cb: () => void, visible: boolean) {
+  if (!visible) return whenSettled(cb);
+  const id = window.setTimeout(cb, 16);
+  return () => window.clearTimeout(id);
+}
+
 // Heights on the fine grid, each sampled only when something first needs it:
 // the coarse ground needs a sixteenth of them, and full detail is filled in
 // only along the part of the mountain the climber actually gets close to.
@@ -263,6 +292,9 @@ function makeField() {
   return { n, d, at };
 }
 type Field = ReturnType<typeof makeField>;
+
+// The ground never changes, so its heights and patches outlive any one canvas.
+const GROUND = makeField();
 
 // A patch of ground from grid cell (i0, j0), `cells` across, every `step`th
 // point, centred on `centre`. A skirt hangs from its rim so where a coarse
@@ -323,6 +355,56 @@ function patchGeometry(f: Field, i0: number, j0: number, cells: number, step: nu
   return g;
 }
 
+// The patches the first view needs, cut ahead of time: the longest job in the
+// build, so it is done a slice at a time and never holds up the page.
+const PATCHES = new Map<string, THREE.BufferGeometry>();
+function chunkCentre(i0: number, j0: number) {
+  return new THREE.Vector3(-HALF + (i0 + CELLS / 2) * GROUND.d, GROUND.at(i0 + CELLS / 2, j0 + CELLS / 2), -HALF + (j0 + CELLS / 2) * GROUND.d);
+}
+function chunkPatch(i0: number, j0: number, step: number) {
+  const key = `${i0},${j0},${step}`;
+  let g = PATCHES.get(key);
+  if (!g) PATCHES.set(key, (g = patchGeometry(GROUND, i0, j0, CELLS, step, chunkCentre(i0, j0), true)));
+  return g;
+}
+// The whole ground at half detail, only ever drawn into the shadow map. Its
+// samples are the ones the half and quarter detail patches use.
+let shadowPatch: THREE.BufferGeometry | null = null;
+const groundShadow = () => (shadowPatch ??= patchGeometry(GROUND, 0, 0, GRID, 2, new THREE.Vector3(), false));
+
+function* cutGround() {
+  // Counted out in rows of samples, then in chunks.
+  const rows = GRID / 2 + 1;
+  const total = rows + CHUNKS * CHUNKS * 2;
+  let done = 0;
+  for (let j = 0; j <= GRID; j += 2) {
+    for (let i = 0; i <= GRID; i += 2) GROUND.at(i, j);
+    yield (done += 1) / total;
+  }
+  const eye = new THREE.Vector3(...STOP_SHOTS[0].pos);
+  for (let cj = 0; cj < CHUNKS; cj += 1)
+    for (let ci = 0; ci < CHUNKS; ci += 1) {
+      const i0 = ci * CELLS;
+      const j0 = cj * CELLS;
+      LOD_STEPS.slice(1).forEach((step) => chunkPatch(i0, j0, step));
+      yield (done += 1) / total;
+      if (chunkCentre(i0, j0).distanceTo(eye) < STREAM) chunkPatch(i0, j0, 1);
+      yield (done += 1) / total;
+    }
+  groundShadow();
+}
+const groundWork = cutGround();
+let groundCut = 0;
+/** Works on the ground for about `ms`, and says how much of it is done. */
+function prepareGround(ms: number) {
+  const until = performance.now() + ms;
+  while (groundCut < 1 && performance.now() < until) {
+    const { done, value } = groundWork.next();
+    groundCut = done ? 1 : Math.min(0.99, value as number);
+  }
+  return groundCut;
+}
+
 type Chunk = { lod: THREE.LOD; centre: THREE.Vector3; i0: number; j0: number; fine: boolean };
 // Full detail is built this close, a little ahead of where the LOD wants it.
 const STREAM = LOD_FROM[1] + 45;
@@ -330,31 +412,28 @@ const STREAM = LOD_FROM[1] + 45;
 function Terrain() {
   const material = useTerrainMaterial();
   const caster = useRef<THREE.Mesh>(null);
-  const { field, chunks, shadowGeometry } = useMemo(() => {
-    const field = makeField();
-    // The whole ground at half detail, only ever drawn into the shadow map.
-    // Its samples are the ones the half and quarter detail patches use.
-    const shadowGeometry = patchGeometry(field, 0, 0, GRID, 2, new THREE.Vector3(), false);
+  const { chunks, shadowGeometry } = useMemo(() => {
+    const shadowGeometry = groundShadow();
     const chunks: Chunk[] = [];
     for (let cj = 0; cj < CHUNKS; cj += 1)
       for (let ci = 0; ci < CHUNKS; ci += 1) {
         const i0 = ci * CELLS;
         const j0 = cj * CELLS;
-        const centre = new THREE.Vector3(-HALF + (i0 + CELLS / 2) * field.d, field.at(i0 + CELLS / 2, j0 + CELLS / 2), -HALF + (j0 + CELLS / 2) * field.d);
+        const centre = chunkCentre(i0, j0);
         const lod = new THREE.LOD();
         lod.position.copy(centre);
         LOD_STEPS.slice(1).forEach((step, k) => {
-          const mesh = new THREE.Mesh(patchGeometry(field, i0, j0, CELLS, step, centre, true), material);
+          const mesh = new THREE.Mesh(chunkPatch(i0, j0, step), material);
           mesh.receiveShadow = true;
           lod.addLevel(mesh, k === 0 ? 0 : LOD_FROM[2], 0.1);
         });
         chunks.push({ lod, centre, i0, j0, fine: false });
       }
-    return { field, chunks, shadowGeometry };
+    return { chunks, shadowGeometry };
   }, [material]);
 
   const refine = (c: Chunk) => {
-    const mesh = new THREE.Mesh(patchGeometry(field, c.i0, c.j0, CELLS, 1, c.centre, true), material);
+    const mesh = new THREE.Mesh(chunkPatch(c.i0, c.j0, 1), material);
     mesh.receiveShadow = true;
     c.lod.levels[0].distance = LOD_FROM[1];
     c.lod.addLevel(mesh, 0, 0.1);
@@ -1687,7 +1766,7 @@ function Flight({ progress, playhead, reducedMotion }: Pick<Props, "progress" | 
   }, [camera, fov]);
 
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05);
+    const dt = THREE.MathUtils.clamp(delta, 0, 0.05);
     const goal = progress.current ?? 0;
     if (reducedMotion) state.head = goal;
     else {
@@ -2124,8 +2203,12 @@ function Verge() {
 // it doesn't fall over when a material is rebuilt or dropped while it waits.
 function compileAll(gl: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera) {
   const pending = gl.compile(scene, camera);
+  const started = performance.now();
   return new Promise<void>((resolve) => {
     const check = () => {
+      // A phone short of GPU memory can lose the context mid-build, and then
+      // no shader ever reports ready: stop waiting rather than hang the page.
+      if (gl.getContext().isContextLost() || performance.now() - started > 6000) return resolve();
       pending.forEach((m) => {
         const program = (gl.properties.get(m) as { currentProgram?: { isReady: () => boolean } }).currentProgram;
         if (!program || program.isReady()) pending.delete(m);
@@ -2137,8 +2220,9 @@ function compileAll(gl: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.C
   });
 }
 
-function Ready({ onReady, night, staged }: { onReady: () => void; night: boolean; staged: number }) {
-  const fired = useRef(false);
+function Ready({ onWarm, onReady, night, staged, visible }: { onWarm: () => void; onReady: () => void; night: boolean; staged: number; visible: boolean }) {
+  const watched = useRef(visible);
+  watched.current = visible;
   const gl = useThree((s) => s.gl);
   const scene = useThree((s) => s.scene);
   const camera = useThree((s) => s.camera);
@@ -2154,24 +2238,50 @@ function Ready({ onReady, night, staged }: { onReady: () => void; night: boolean
   // front, in parallel where the browser can (KHR_parallel_shader_compile),
   // without blocking the page, and again whenever more of the world is added.
   const warm = () =>
-    compileAll(gl, scene, camera).then(() => {
-      const seen = new Set<THREE.Texture>();
-      scene.traverse((o) => {
-        const material = (o as THREE.Mesh).material;
-        for (const m of Array.isArray(material) ? material : material ? [material] : []) {
-          for (const v of Object.values(m)) if (v instanceof THREE.Texture) seen.add(v);
+    compileAll(gl, scene, camera)
+      .then(async () => {
+        const seen = new Set<THREE.Texture>();
+        scene.traverse((o) => {
+          const material = (o as THREE.Mesh).material;
+          for (const m of Array.isArray(material) ? material : material ? [material] : []) {
+            for (const v of Object.values(m)) if (v instanceof THREE.Texture) seen.add(v);
+          }
+        });
+        for (const t of seen) {
+          // Already on the GPU: nothing to upload.
+          if ((gl.properties.get(t) as { __webglInit?: boolean; __version?: number }).__version === t.version) continue;
+          try { gl.initTexture(t); } catch { /* Uploads on first use instead. */ }
+          await new Promise<void>((resolve) => { soon(resolve, watched.current); });
         }
-      });
-      seen.forEach((t) => gl.initTexture(t));
-    });
+      })
+      .catch(() => { /* Warming is an optimisation: never let it block the climb. */ });
+  // Nothing is drawn until the first warm-up is done, so no draw waits on a
+  // shader. onWarm then starts the frames.
   useEffect(() => {
-    if (fired.current) void warm();
+    void warm().then(() => {
+      onWarm();
+      redraw();
+    });
   }, [night, staged]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Paused, the last frame still shows through the corner of the 2D page:
+  // draw a fresh one whenever the light or the size of it changes.
+  const get = useThree((s) => s.get);
+  const size = useThree((s) => s.size);
+  const redraw = () => {
+    if (frames.current < 3 || watched.current || get().frameloop !== "never" || gl.getContext().isContextLost()) return;
+    // One ordinary frame on: paused, the clock only moves by what it is told.
+    get().advance(get().clock.elapsedTime + 1 / 60);
+  };
+  useEffect(() => {
+    const id = window.setTimeout(redraw, 120);
+    return () => window.clearTimeout(id);
+  }, [size]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The first frames upload the geometry and draw the shadows; once they are
+  // through, what is left is smooth.
+  const frames = useRef(0);
   useFrame(() => {
-    if (!fired.current) {
-      fired.current = true;
-      void warm().then(onReady);
-    }
+    frames.current += 1;
+    if (frames.current === 3) onReady();
   });
   return null;
 }
@@ -2208,23 +2318,46 @@ function GoldenSky() {
   return <Sky ref={sky} distance={4500} sunPosition={SKY_SUN} turbidity={9} rayleigh={2.4} mieCoefficient={0.007} mieDirectionalG={0.9} />;
 }
 
-function World({ projects, progress, playhead, night, reducedMotion, onReady }: Props) {
+// The pieces of the first view, built one at a time: the ground's heights,
+// the ground, the trees, the water and trail, the verge, then two camps.
+const CORE = 7;
+
+function World({ projects, progress, playhead, night, reducedMotion, visible, onProgress, onWarm, onReady }: Props & { onWarm: () => void }) {
   const places = useMemo(() => inscriptions(), []);
   const panels = useMemo(() => CHAPTERS.map((c) => panelFor(c, projects)), [projects]);
 
   // Load what the first view shows, then the camps further up one at a time
   // while the reader is still looking at the first: the loader only ever
   // waits for what is on screen.
-  const [staged, setStaged] = useState(2);
+  const [step, setStep] = useState(0);
+  useEffect(() => {
+    // Warming up the GPU is the last part of the bar.
+    onProgress((step === 0 ? prepareGround(0) : step) / (CORE + 1));
+    if (step >= CORE) return;
+    let cancel = () => {};
+    const next = () => {
+      if (step > 0) return setStep(step + 1);
+      const cut = prepareGround(visible ? 24 : 6);
+      onProgress(cut / (CORE + 1));
+      if (cut < 1) cancel = soon(next, visible);
+      else setStep(1);
+    };
+    cancel = soon(next, visible);
+    return () => cancel();
+  }, [step, visible, onProgress]);
+  const [more, setMore] = useState(2);
+  const staged = step < CORE ? Math.max(0, step - 4) : more;
   const [ready, setReady] = useState(false);
   const loaded = useCallback(() => {
     setReady(true);
+    onProgress(1);
     onReady();
-  }, [onReady]);
+  }, [onProgress, onReady]);
   useEffect(() => {
-    if (!ready || staged >= CHAPTERS.length) return;
-    return whenIdle(() => setStaged((n) => n + 1), 400);
-  }, [ready, staged]);
+    if (!ready || more >= CHAPTERS.length) return;
+    const add = () => setMore((n) => n + 1);
+    return visible ? whenIdle(add, 400) : whenSettled(add);
+  }, [ready, more, visible]);
 
   // Golden hour from the south-west, or a moonlit night.
   const sun: [number, number, number] = night ? [-80, 90, -60] : SUN;
@@ -2246,7 +2379,7 @@ function World({ projects, progress, playhead, night, reducedMotion, onReady }: 
         intensity={night ? 0.9 : 3.4}
         color={night ? "#a8bcff" : "#ffe6c8"}
         castShadow
-        shadow-mapSize={[2048, 2048]}
+        shadow-mapSize={PHONE() ? [1024, 1024] : [2048, 2048]}
         shadow-camera-left={-WORLD / 2}
         shadow-camera-right={WORLD / 2}
         shadow-camera-top={WORLD / 2}
@@ -2259,12 +2392,16 @@ function World({ projects, progress, playhead, night, reducedMotion, onReady }: 
         shadow-normalBias={0.4}
       />
 
-      <Terrain />
-      <Trees />
-      <Water night={night} />
-      <Clouds night={night} shots={STOP_SHOTS} />
-      <Trail />
-      <Verge />
+      {step >= 1 && <Terrain />}
+      {step >= 2 && <Trees />}
+      {step >= 3 && (
+        <>
+          <Water night={night} />
+          <Clouds night={night} shots={STOP_SHOTS} />
+          <Trail />
+        </>
+      )}
+      {step >= 4 && <Verge />}
 
       {CHAPTERS.map((chapter, i) => {
         if (i >= staged) return null;
@@ -2284,7 +2421,7 @@ function World({ projects, progress, playhead, night, reducedMotion, onReady }: 
 
       <Flight progress={progress} playhead={playhead} reducedMotion={reducedMotion} />
 
-      <Ready onReady={loaded} night={night} staged={staged} />
+      {step >= CORE && <Ready onWarm={onWarm} onReady={loaded} night={night} staged={staged} visible={visible} />}
     </>
   );
 }
@@ -2292,40 +2429,107 @@ function World({ projects, progress, playhead, night, reducedMotion, onReady }: 
 // The scene ignores which chapter is active (it reads the scroll directly),
 // so scrolling between chapters never re-renders the world, and a rebuilt
 // callback or element ref never does either.
-const IGNORED: (keyof Props)[] = ["active", "onReady", "eventRoot"];
+const IGNORED: (keyof Props)[] = ["active", "shown", "onProgress", "onReady", "eventRoot"];
 const StillWorld = memo(World, (a, b) => {
   const keys = Object.keys(a) as (keyof Props)[];
   return keys.every((k) => IGNORED.includes(k) || a[k] === b[k]);
 });
 
+// Catches the canvas failing outright (as it does when the context is lost
+// before the scene is set up) so the page can try a fresh one.
+class CanvasGuard extends Component<{ onFail: () => void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {
+    this.props.onFail();
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+/** A touch-first, small-screen device: a phone, with a phone's GPU memory. */
+const PHONE = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse) and (max-width: 900px)").matches;
+
 export default function ExploreScene(props: Props) {
   // Start sharp; if the frame rate sags, step down to fewer pixels and stay
   // there. Flipping back and forth resizes every buffer and stutters. Only
   // watch once the climb has loaded: the loading frames are always slow.
-  const [dpr, setDpr] = useState(1.5);
+  // Phones have far less GPU memory: start at fewer pixels there.
+  const [dpr, setDpr] = useState(() => (PHONE() ? 1.25 : 1.5));
   const [watching, setWatching] = useState(false);
-  const { onReady } = props;
+  // Frames start once the scene is warm. Out of sight they stop as soon as
+  // it is ready, and start again when it is shown.
+  const [drawing, setDrawing] = useState(false);
+  const warm = useCallback(() => setDrawing(true), []);
+  const { onReady, visible, shown } = props;
   const ready = useCallback(() => {
     onReady();
     setWatching(true);
   }, [onReady]);
+  // A phone short of GPU memory can drop the WebGL context, and then nothing
+  // in the scene can draw or report that it is ready. Start again on a fresh
+  // canvas with fewer pixels; if that fails too, let the page go on without
+  // the 3D view. And whatever happens, never leave the loader up for good.
+  const [attempt, setAttempt] = useState(0);
+  const [broken, setBroken] = useState(false);
+  useEffect(() => {
+    if (!visible || watching) return;
+    const id = window.setTimeout(() => { setDrawing(true); ready(); }, 15000);
+    return () => window.clearTimeout(id);
+  }, [ready, visible, watching]);
+  const tried = useRef(-1);
+  const retry = useCallback(() => {
+    if (tried.current === attempt) return;
+    tried.current = attempt;
+    setDrawing(false);
+    if (attempt < 2) {
+      setDpr(1);
+      window.setTimeout(() => setAttempt((a) => a + 1), 300);
+    } else {
+      setBroken(true);
+      ready();
+    }
+  }, [attempt, ready]);
+  // The context can go before the scene is even set up, with no event left
+  // to hear: until the climb is ready, check on it directly. Asking the
+  // canvas for its context hands back the one it has; it never makes another.
+  useEffect(() => {
+    if (watching) return;
+    const id = window.setInterval(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>(".xp-canvas canvas");
+      const gl = canvas?.getContext("webgl2");
+      if (gl?.isContextLost()) retry();
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [watching, retry]);
+  const created = useCallback(({ gl }: { gl: THREE.WebGLRenderer }) => {
+    gl.domElement.addEventListener("webglcontextlost", (e) => { e.preventDefault(); retry(); }, { once: true });
+  }, [retry]);
+  if (broken) return <p className="xp-nogl">The 3D view couldn&apos;t start on this device. Everything here is also on the 2D site, linked at the top.</p>;
   return (
-    <Canvas
-      className="xp-canvas"
-      shadows={{ type: THREE.VSMShadowMap }}
-      dpr={dpr}
-      // Straight to the screen: no post-processing passes, native
-      // multisampling for clean edges, and colours left as painted. The
-      // vignette is a CSS gradient over the canvas, which costs nothing.
-      flat
-      gl={{ antialias: true, stencil: false, powerPreference: "high-performance" }}
-      camera={{ fov: 50, near: 0.05, far: 1500, position: STOP_SHOTS[0].pos }}
-      eventSource={props.eventRoot as RefObject<HTMLElement> | undefined}
-      eventPrefix="client"
-      fallback={<p className="xp-nogl">This view needs WebGL, which your browser has turned off.</p>}
-    >
-      {watching && <PerformanceMonitor onDecline={() => setDpr((d) => Math.max(1, d - 0.25))} />}
-      <StillWorld {...props} onReady={ready} />
-    </Canvas>
+    <CanvasGuard key={attempt} onFail={retry}>
+      <Canvas
+        onCreated={created}
+        className="xp-canvas"
+        shadows={{ type: THREE.VSMShadowMap }}
+        dpr={dpr}
+        frameloop={drawing && (shown || !watching) ? "always" : "never"}
+        // Straight to the screen: no post-processing passes, native
+        // multisampling for clean edges, and colours left as painted. The
+        // vignette is a CSS gradient over the canvas, which costs nothing.
+        flat
+        gl={{ antialias: true, stencil: false, powerPreference: "high-performance" }}
+        camera={{ fov: 50, near: 0.05, far: 1500, position: STOP_SHOTS[0].pos }}
+        eventSource={props.eventRoot as RefObject<HTMLElement> | undefined}
+        eventPrefix="client"
+        fallback={<p className="xp-nogl">This view needs WebGL, which your browser has turned off.</p>}
+      >
+        {watching && visible && <PerformanceMonitor onDecline={() => setDpr((d) => Math.max(1, d - 0.25))} />}
+        <StillWorld {...props} onWarm={warm} onReady={ready} />
+      </Canvas>
+    </CanvasGuard>
   );
 }
