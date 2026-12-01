@@ -746,11 +746,11 @@ export function paintBanner(panel: Panel) {
 export function paintFlag(name: string, language: string | null, colour: string) {
   const W = 512;
   const H = 400;
+  // There are a dozen or more of these, each seen small.
   const canvas = document.createElement("canvas");
-  canvas.width = W * 2;
-  canvas.height = H * 2;
+  canvas.width = W;
+  canvas.height = H;
   const c = canvas.getContext("2d")!;
-  c.scale(2, 2);
   const random = rng(name.length * 97 + (name.charCodeAt(0) || 0) + colour.charCodeAt(2) * 13);
   const pale = colour === "#f8fafc" || colour === "#facc15";
   const ink = pale ? "rgba(32,22,16,0.94)" : "rgba(255,252,244,0.97)";

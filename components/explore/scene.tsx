@@ -28,6 +28,7 @@ import {
 } from "./world";
 import type { Chapter, ExploreProject, Inscription, Shot } from "./world";
 import { panelFor } from "./content";
+import { attempt as begin, isModest, isPhone as PHONE } from "@/lib/device";
 import { getView } from "@/lib/view";
 import { FAR_RED, farSize, graniteTexture, cliffTexture, inscriptionSize, paintArch, paintBanner, paintFar, paintFlag, paintOnRock, paintSnow, paintStoneLetters } from "./painter";
 
@@ -571,7 +572,7 @@ function Trees() {
     const sights = inscriptions().map((at) => ({ from: at.eye, to: at.center }));
     const random = rng(42);
     const out: { x: number; y: number; z: number; s: number; tint: number; turn: number; lean: number }[] = [];
-    for (let tries = 0; tries < 40000 && out.length < 2600; tries += 1) {
+    for (let tries = 0; tries < 40000 && out.length < (isModest() ? 1200 : 2600); tries += 1) {
       const x = (random() - 0.5) * WORLD * 0.92;
       const z = (random() - 0.5) * WORLD * 0.92;
       // The cheap test first: most spots fail before the ground is sampled.
@@ -1351,16 +1352,23 @@ function Cloth({ pin, width, height, texture, wind, seed, href, fly }: ClothProp
   };
 
   // Let it settle before anyone gets close, in time the browser has spare.
-  useEffect(
-    () =>
-      whenIdle(() => {
-        for (let i = 0; i < 150; i += 1) step(1 / 60);
-        sim.geometry.attributes.position.needsUpdate = true;
-        sim.geometry.computeVertexNormals();
-        sim.geometry.computeBoundingSphere();
-      }, 2000),
-    [sim], // eslint-disable-line react-hooks/exhaustive-deps
-  );
+  // A few steps at a time: there are a dozen flags, all settling together.
+  useEffect(() => {
+    let left = 150;
+    let cancel = () => {};
+    const settle = () => {
+      for (let i = 0; i < 10 && left > 0; i += 1, left -= 1) step(1 / 60);
+      if (left > 0) {
+        cancel = whenIdle(settle, 2000);
+        return;
+      }
+      sim.geometry.attributes.position.needsUpdate = true;
+      sim.geometry.computeVertexNormals();
+      sim.geometry.computeBoundingSphere();
+    };
+    cancel = whenIdle(settle, 2000);
+    return () => cancel();
+  }, [sim]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useFrame(({ camera }, delta) => {
     // Only simulate cloth the climber is close enough to see move.
@@ -2137,7 +2145,7 @@ function Verge() {
     const random = rng(77);
     const stones: { x: number; y: number; z: number; s: number; r: number }[] = [];
     const tufts: { x: number; y: number; z: number; s: number; r: number; tint: number }[] = [];
-    for (let i = 0; i < 1400; i += 1) {
+    for (let i = 0; i < (isModest() ? 600 : 1400); i += 1) {
       const s = random();
       const p = trailPoint(s);
       const q = trailPoint(Math.min(1, s + 0.002));
@@ -2260,7 +2268,8 @@ function Ready({ onWarm, onReady, night, staged, visible }: { onWarm: () => void
   useEffect(() => {
     void warm().then(() => {
       onWarm();
-      redraw();
+      // Out of sight, one new frame once everything is in, not one a camp.
+      if (staged >= CHAPTERS.length) redraw();
     });
   }, [night, staged]); // eslint-disable-line react-hooks/exhaustive-deps
   // Paused, its last frame is what a flight comes down to: draw a fresh one
@@ -2369,7 +2378,7 @@ function World({ projects, progress, playhead, night, reducedMotion, visible, on
       <color attach="background" args={[haze]} />
       <fogExp2 attach="fog" args={[haze, night ? 0.0042 : 0.0034]} />
       {night ? (
-        <Stars radius={300} depth={80} count={5000} factor={5} saturation={0} fade speed={0.3} />
+        <Stars radius={300} depth={80} count={isModest() ? 1500 : 5000} factor={5} saturation={0} fade speed={0.3} />
       ) : (
         <GoldenSky />
       )}
@@ -2379,7 +2388,7 @@ function World({ projects, progress, playhead, night, reducedMotion, visible, on
         intensity={night ? 0.9 : 3.4}
         color={night ? "#a8bcff" : "#ffe6c8"}
         castShadow
-        shadow-mapSize={PHONE() ? [1024, 1024] : [2048, 2048]}
+        shadow-mapSize={isModest() ? [1024, 1024] : [1536, 1536]}
         shadow-camera-left={-WORLD / 2}
         shadow-camera-right={WORLD / 2}
         shadow-camera-top={WORLD / 2}
@@ -2450,15 +2459,17 @@ class CanvasGuard extends Component<{ onFail: () => void; children: ReactNode },
   }
 }
 
-/** A touch-first, small-screen device: a phone, with a phone's GPU memory. */
-const PHONE = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse) and (max-width: 900px)").matches;
+// Four samples a pixel, colour and depth, held twice over: past about two
+// million pixels the canvas alone is hundreds of megabytes.
+const MOST_PIXELS = 2e6;
+const sharpest = () => Math.max(1, Math.min(1.5, Math.sqrt(MOST_PIXELS / (window.innerWidth * window.innerHeight))));
 
 export default function ExploreScene(props: Props) {
   // Start sharp; if the frame rate sags, step down to fewer pixels and stay
   // there. Flipping back and forth resizes every buffer and stutters. Only
   // watch once the climb has loaded: the loading frames are always slow.
   // Phones have far less GPU memory: start at fewer pixels there.
-  const [dpr, setDpr] = useState(() => (PHONE() ? 1.25 : 1.5));
+  const [dpr, setDpr] = useState(() => (PHONE() ? 1.25 : isModest() ? Math.min(1, sharpest()) : sharpest()));
   const [watching, setWatching] = useState(false);
   // Frames start once the scene is warm. Out of sight they stop as soon as
   // it is ready, and start again when it is shown.
@@ -2480,13 +2491,24 @@ export default function ExploreScene(props: Props) {
     const id = window.setTimeout(() => { setDrawing(true); ready(); }, 15000);
     return () => window.clearTimeout(id);
   }, [ready, visible, watching]);
+  // If the page goes down before it is through, the next visit is gentler.
+  const through = useRef<() => void>(() => {});
+  useEffect(() => {
+    through.current = begin("3d");
+    return () => through.current();
+  }, []);
+  useEffect(() => {
+    if (!watching) return;
+    const id = window.setTimeout(() => through.current(), 2500);
+    return () => window.clearTimeout(id);
+  }, [watching]);
   const tried = useRef(-1);
   const retry = useCallback(() => {
     if (tried.current === attempt) return;
     tried.current = attempt;
     setDrawing(false);
     if (attempt < 2) {
-      setDpr(1);
+      setDpr((d) => Math.min(d, 1));
       window.setTimeout(() => setAttempt((a) => a + 1), 300);
     } else {
       setBroken(true);
@@ -2523,13 +2545,13 @@ export default function ExploreScene(props: Props) {
         // multisampling for clean edges, and colours left as painted. The
         // vignette is a CSS gradient over the canvas, which costs nothing.
         flat
-        gl={{ antialias: true, stencil: false, powerPreference: "high-performance" }}
+        gl={{ antialias: PHONE() || !isModest(), stencil: false, powerPreference: "high-performance" }}
         camera={{ fov: 50, near: 0.05, far: 1500, position: STOP_SHOTS[0].pos }}
         eventSource={props.eventRoot as RefObject<HTMLElement> | undefined}
         eventPrefix="client"
         fallback={<p className="xp-nogl">This view needs WebGL, which your browser has turned off.</p>}
       >
-        {watching && visible && <PerformanceMonitor onDecline={() => setDpr((d) => Math.max(1, d - 0.25))} />}
+        {watching && visible && <PerformanceMonitor onDecline={() => setDpr((d) => Math.min(d, Math.max(isModest() ? 0.7 : 1, d - 0.25)))} />}
         <StillWorld {...props} onWarm={warm} onReady={ready} />
       </Canvas>
     </CanvasGuard>

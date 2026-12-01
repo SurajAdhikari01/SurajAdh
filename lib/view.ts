@@ -15,9 +15,11 @@ type View = {
   landed: boolean;
   /** The terminal has loaded, so the climb may start to. */
   terminal: boolean;
+  /** On the climb, with the home page kept, hidden, underneath. */
+  climb: boolean;
 };
 
-const initial: View = { cli: false, target: null, landed: false, terminal: false };
+const initial: View = { cli: false, target: null, landed: false, terminal: false, climb: false };
 let view = initial;
 const listeners = new Set<() => void>();
 

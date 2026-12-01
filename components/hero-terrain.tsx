@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { HeroRange } from "@/components/hero-range";
+import { attempt, failed, isModest, isSoftware } from "@/lib/device";
 
 /*
  * A small hand-written WebGL2 terrain renderer. No libraries.
@@ -105,7 +107,8 @@ uniform sampler2D uHeight;
 float ground(vec2 xz) {
   vec2 uv = uvOf(xz);
   if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return -1.0;
-  vec2 hv = texture(uHeight, uv).rg;
+  // At a set level: reads inside loops compile far faster for it on Windows.
+  vec2 hv = textureLod(uHeight, uv, 0.0).rg;
   return (hv.x + hv.y / 255.0) * uHMax;
 }
 `;
@@ -463,9 +466,6 @@ function compile(gl: WebGL2RenderingContext, type: number, source: string) {
   const shader = gl.createShader(type)!;
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
-  }
   return shader;
 }
 
@@ -474,10 +474,30 @@ function link(gl: WebGL2RenderingContext, vert: string, frag: string) {
   gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vert));
   gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, frag));
   gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    throw new Error(gl.getProgramInfoLog(program) ?? "link");
-  }
   return program;
+}
+
+// Asking whether a program linked waits for it, and the whole page with it.
+// Where the browser compiles in the background, ask only whether it is done.
+function whenLinked(gl: WebGL2RenderingContext, programs: WebGLProgram[], go: () => void, fail: () => void) {
+  const parallel = gl.getExtension("KHR_parallel_shader_compile");
+  let id = 0;
+  const check = () => {
+    if (gl.isContextLost()) return;
+    if (parallel && !programs.every((p) => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR))) {
+      id = window.setTimeout(check, 20);
+      return;
+    }
+    for (const p of programs) {
+      if (gl.getProgramParameter(p, gl.LINK_STATUS)) continue;
+      console.warn("hero terrain: shaders failed", gl.getProgramInfoLog(p));
+      fail();
+      return;
+    }
+    go();
+  };
+  id = window.setTimeout(check, 0);
+  return () => window.clearTimeout(id);
 }
 
 /* ── Theme colours, read from the page so the range belongs to it ────────── */
@@ -509,259 +529,304 @@ const SHADOW_SIZE: [number, number] = [768, 480];
 
 export function HeroTerrain({ onSun }: { onSun?: (sun: Vec3) => void }) {
   const glRef = useRef<HTMLCanvasElement>(null);
+  // A picture of the range, where drawing it is too much to ask.
+  const [still, setStill] = useState(false);
+  const [drawn, setDrawn] = useState(false);
 
   useEffect(() => {
     const canvas = glRef.current;
-    const gl = canvas?.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, powerPreference: "high-performance" });
-    if (!canvas || !gl) return;
+    if (!canvas) return;
+    if (failed("hero") || isSoftware()) return setStill(true);
+    const gl = canvas.getContext("webgl2", { antialias: !isModest(), alpha: true, premultipliedAlpha: true, powerPreference: "high-performance", failIfMajorPerformanceCaveat: true });
+    if (!gl) return setStill(true);
+    const through = attempt("hero");
+    const lost = () => setStill(true);
+    canvas.addEventListener("webglcontextlost", lost);
+    let safe = 0;
 
-    let terrain: WebGLProgram;
-    let heightProgram: WebGLProgram;
-    let detailProgram: WebGLProgram;
-    let shadowProgram: WebGLProgram;
-    try {
-      terrain = link(gl, VERT, FRAG);
-      heightProgram = link(gl, QUAD_VERT, HEIGHT_FRAG);
-      detailProgram = link(gl, QUAD_VERT, DETAIL_FRAG);
-      shadowProgram = link(gl, QUAD_VERT, SHADOW_FRAG);
-    } catch (error) {
-      console.warn("hero terrain: shaders failed", error);
-      return;
-    }
-
-    // Surface detail is baked at several texels per mesh cell; smaller
-    // screens get a smaller bake.
-    const small = Math.min(window.innerWidth, window.innerHeight) < 700;
-    const detailSize: [number, number] = small ? [1024, 640] : [1536, 960];
-
-    /* Geometry: a flat grid of indices; the vertex shader reads heights. */
-    const indices = buildIndices();
-    const terrainVao = gl.createVertexArray();
-    gl.bindVertexArray(terrainVao);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
-    const quadVao = gl.createVertexArray();
-
-    /* Textures, one unit each: 0 height, 1 surface, 2 light, 3 shadow. */
-    const texture = (unit: number, w: number, h: number, internal: number, format: number) => {
-      const tex = gl.createTexture()!;
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, gl.UNSIGNED_BYTE, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      return tex;
-    };
-    const heightTex = texture(0, NX, NZ, gl.RGBA8, gl.RGBA);
-    const surfaceTex = texture(1, ...detailSize, gl.RGBA8, gl.RGBA);
-    const lightTex = texture(2, ...detailSize, gl.RGBA8, gl.RGBA);
-    const shadowTex = texture(3, ...SHADOW_SIZE, gl.R8, gl.RED);
-    const target = (...textures: WebGLTexture[]) => {
-      const fb = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-      textures.forEach((tex, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, tex, 0));
-      gl.drawBuffers(textures.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
-      return fb;
-    };
-    const heightFb = target(heightTex);
-    const detailFb = target(surfaceTex, lightTex);
-    const shadowFb = target(shadowTex);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-    const shareTerrain = (program: WebGLProgram) => {
-      gl.useProgram(program);
-      const u = (name: string) => gl.getUniformLocation(program, name);
-      gl.uniform1i(u("uHeight"), 0);
-      gl.uniform1i(u("uSurface"), 1);
-      gl.uniform1i(u("uLight"), 2);
-      gl.uniform1i(u("uShadow"), 3);
-      gl.uniform4f(u("uBounds"), X0, Z0, 1 / (X1 - X0), 1 / (Z1 - Z0));
-      gl.uniform2f(u("uGrid"), NX, NZ);
-      gl.uniform1f(u("uHMax"), H_MAX);
-      return u;
-    };
-    shareTerrain(heightProgram);
-    const detailU = shareTerrain(detailProgram);
-    gl.uniform1f(detailU("uTexel"), (X1 - X0) / detailSize[0]);
-    const shadowU = shareTerrain(shadowProgram);
-    const uT = shareTerrain(terrain);
-
-    const bake = (program: WebGLProgram, fb: WebGLFramebuffer | null, w: number, h: number) => {
-      gl.useProgram(program);
-      gl.bindVertexArray(quadVao);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-      gl.viewport(0, 0, w, h);
-      gl.disable(gl.DEPTH_TEST);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.enable(gl.DEPTH_TEST);
-    };
-    // Once: the heightfield, then its surface detail.
-    bake(heightProgram, heightFb, NX, NZ);
-    bake(detailProgram, detailFb, ...detailSize);
-
-    /* Theme */
-    const applyTheme = () => {
-      const dark = document.documentElement.classList.contains("dark");
-      gl.useProgram(terrain);
-      gl.uniform3fv(uT("uFog"), readColour("--background"));
-      // Light in linear space. Dark: alpenglow over blue dusk. Light: a clear
-      // golden morning, the way Machapuchare looks from Sarangkot.
-      const set = dark
-        ? { sun: [1.75, 1.1, 0.72], sky: [0.05, 0.075, 0.15], rock: [0.06, 0.05, 0.048], snow: [0.82, 0.84, 0.9], haze: [0.05, 0.065, 0.11] }
-        : { sun: [2.0, 1.4, 0.82], sky: [0.075, 0.13, 0.3], rock: [0.085, 0.065, 0.055], snow: [0.84, 0.86, 0.9], haze: [0.5, 0.58, 0.74] };
-      gl.uniform3fv(uT("uSunColor"), set.sun);
-      gl.uniform3fv(uT("uSky"), set.sky);
-      gl.uniform3fv(uT("uRock"), set.rock);
-      gl.uniform3fv(uT("uSnow"), set.snow);
-      gl.uniform3fv(uT("uHaze"), set.haze);
-    };
-    applyTheme();
-    gl.enable(gl.DEPTH_TEST);
-
-    /* State */
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const rest = { az: -0.95, el: 0.34, yaw: 0 };
-    const goal = { ...rest };
-    const current = reduce ? { ...rest } : { az: -1.5, el: 0.06, yaw: 0 };
-    let cssW = 1;
-    let cssH = 1;
-    let onScreen = true;
-    let lastSun: Vec3 = [0, 0, 0];
-    let lastPublished: Vec3 = [9, 9, 9];
-
-    const resize = () => {
-      cssW = canvas.clientWidth;
-      cssH = canvas.clientHeight;
-      const dpr = Math.min(window.devicePixelRatio || 1, TERRAIN_DPR);
-      canvas.width = Math.max(1, Math.round(cssW * dpr));
-      canvas.height = Math.max(1, Math.round(cssH * dpr));
-    };
-
-    const draw = () => {
-      const { eye, mvp } = cameraFor(current.yaw, cssW / cssH);
-      // Azimuth is in screen terms (negative = from the left); world x is
-      // mirrored on screen, so flip it for the shaders.
-      const screen = norm([
-        Math.cos(current.el) * Math.sin(current.az),
-        Math.sin(current.el),
-        -Math.cos(current.el) * Math.cos(current.az) * 0.6,
-      ]);
-      const sun: Vec3 = [-screen[0], screen[1], screen[2]];
-
-      if (Math.abs(sun[0] - lastSun[0]) + Math.abs(sun[1] - lastSun[1]) + Math.abs(sun[2] - lastSun[2]) > 1e-4) {
-        // Only when the sun has moved: the shadow map.
-        gl.useProgram(shadowProgram);
-        gl.uniform3fv(shadowU("uSun"), sun);
-        bake(shadowProgram, shadowFb, ...SHADOW_SIZE);
-        lastSun = sun;
-      }
-
-      // Every frame: the terrain.
-      gl.useProgram(terrain);
-      gl.bindVertexArray(terrainVao);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.uniformMatrix4fv(uT("uMvp"), false, mvp);
-      gl.uniform3fv(uT("uEye"), eye);
-      gl.uniform3fv(uT("uSun"), sun);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
-
-      // Only touch the page's styles when the shadow would visibly change.
-      if (Math.abs(screen[0] - lastPublished[0]) + Math.abs(screen[1] - lastPublished[1]) > 0.02) {
-        lastPublished = screen;
-        onSun?.(screen);
-      }
-    };
-
-    let frame = 0;
-    let running = false;
-    const step = () => {
-      if (!onScreen) {
-        running = false;
-        return;
-      }
-      const ease = 0.06;
-      current.az += (goal.az - current.az) * ease;
-      current.el += (goal.el - current.el) * ease;
-      current.yaw += (goal.yaw - current.yaw) * ease;
-      const settled =
-        Math.abs(goal.az - current.az) < 5e-4 &&
-        Math.abs(goal.el - current.el) < 5e-4 &&
-        Math.abs(goal.yaw - current.yaw) < 5e-4;
-      if (settled) Object.assign(current, goal);
-      draw();
-      running = !settled;
-      if (running) frame = requestAnimationFrame(step);
-    };
-    const kick = () => {
-      if (!onScreen) return;
-      if (reduce) return draw();
-      if (!running) {
-        running = true;
-        frame = requestAnimationFrame(step);
-      }
-    };
-    const redraw = () => {
-      if (!running && onScreen) draw();
-    };
-
-    const onPointer = (event: PointerEvent) => {
-      if (event.pointerType !== "mouse" || !onScreen) return;
-      const nx = event.clientX / window.innerWidth - 0.5;
-      const ny = event.clientY / window.innerHeight - 0.5;
-      goal.az = nx * 2.6;
-      goal.el = 0.36 - ny * 0.36;
-      goal.yaw = nx * 0.08;
-      kick();
-    };
-    const onLeave = () => {
-      Object.assign(goal, rest);
-      kick();
-    };
-    const themeWatch = new MutationObserver(() => {
-      applyTheme();
-      redraw();
-    });
-    themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-
-    const visibility = new IntersectionObserver(([entry]) => {
-      onScreen = entry.isIntersecting;
-      if (onScreen) kick();
-    });
-    visibility.observe(canvas);
-
-    resize();
-    kick();
-    let resizeFrame = 0;
-    const sizes = new ResizeObserver(() => {
-      cancelAnimationFrame(resizeFrame);
-      resizeFrame = requestAnimationFrame(() => {
-        resize();
-        if (running) return;
-        draw();
-      });
-    });
-    sizes.observe(canvas);
-    window.addEventListener("pointermove", onPointer, { passive: true });
-    document.documentElement.addEventListener("pointerleave", onLeave);
-
+    const terrain = link(gl, VERT, FRAG);
+    const heightProgram = link(gl, QUAD_VERT, HEIGHT_FRAG);
+    const detailProgram = link(gl, QUAD_VERT, DETAIL_FRAG);
+    const shadowProgram = link(gl, QUAD_VERT, SHADOW_FRAG);
+    let close = () => {};
+    const stopWaiting = whenLinked(gl, [terrain, heightProgram, detailProgram, shadowProgram], () => {
+      close = start(canvas, gl, { terrain, heightProgram, detailProgram, shadowProgram }, () => setDrawn(true), onSun);
+      safe = window.setTimeout(through, 3000);
+    }, lost);
     return () => {
-      cancelAnimationFrame(frame);
-      cancelAnimationFrame(resizeFrame);
-      sizes.disconnect();
-      visibility.disconnect();
-      themeWatch.disconnect();
-      window.removeEventListener("pointermove", onPointer);
-      document.documentElement.removeEventListener("pointerleave", onLeave);
+      canvas.removeEventListener("webglcontextlost", lost);
+      window.clearTimeout(safe);
+      through();
+      stopWaiting();
+      close();
       // Free GPU resources, but keep the context alive: React may mount this
       // effect again on the same canvas (it does so deliberately in development).
       [terrain, heightProgram, detailProgram, shadowProgram].forEach((program) => gl.deleteProgram(program));
     };
   }, [onSun]);
 
-  return <canvas ref={glRef} className="hx-terrain" aria-hidden="true" />;
+  return (
+    <>
+      {still
+        ? <div className="hx-terrain is-still is-drawn" aria-hidden="true" />
+        : <canvas ref={glRef} className={`hx-terrain${drawn ? " is-drawn" : ""}`} aria-hidden="true" />}
+      <HeroRange />
+    </>
+  );
+}
+
+type Programs = Record<"terrain" | "heightProgram" | "detailProgram" | "shadowProgram", WebGLProgram>;
+
+function start(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, { terrain, heightProgram, detailProgram, shadowProgram }: Programs, onDrawn: () => void, onSun?: (sun: Vec3) => void) {
+  // Surface detail is baked at several texels per mesh cell; smaller
+  // screens get a smaller bake.
+  const small = isModest() || Math.min(window.innerWidth, window.innerHeight) < 700;
+  const detailSize: [number, number] = small ? [1024, 640] : [1536, 960];
+
+  /* Geometry: a flat grid of indices; the vertex shader reads heights. */
+  const indices = buildIndices();
+  const terrainVao = gl.createVertexArray();
+  gl.bindVertexArray(terrainVao);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+  const quadVao = gl.createVertexArray();
+
+  /* Textures, one unit each: 0 height, 1 surface, 2 light, 3 shadow. */
+  const texture = (unit: number, w: number, h: number, internal: number, format: number) => {
+    const tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  };
+  const heightTex = texture(0, NX, NZ, gl.RGBA8, gl.RGBA);
+  const surfaceTex = texture(1, ...detailSize, gl.RGBA8, gl.RGBA);
+  const lightTex = texture(2, ...detailSize, gl.RGBA8, gl.RGBA);
+  const shadowTex = texture(3, ...SHADOW_SIZE, gl.R8, gl.RED);
+  const target = (...textures: WebGLTexture[]) => {
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    textures.forEach((tex, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, tex, 0));
+    gl.drawBuffers(textures.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return fb;
+  };
+  const heightFb = target(heightTex);
+  const detailFb = target(surfaceTex, lightTex);
+  const shadowFb = target(shadowTex);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  const shareTerrain = (program: WebGLProgram) => {
+    gl.useProgram(program);
+    const u = (name: string) => gl.getUniformLocation(program, name);
+    gl.uniform1i(u("uHeight"), 0);
+    gl.uniform1i(u("uSurface"), 1);
+    gl.uniform1i(u("uLight"), 2);
+    gl.uniform1i(u("uShadow"), 3);
+    gl.uniform4f(u("uBounds"), X0, Z0, 1 / (X1 - X0), 1 / (Z1 - Z0));
+    gl.uniform2f(u("uGrid"), NX, NZ);
+    gl.uniform1f(u("uHMax"), H_MAX);
+    return u;
+  };
+  shareTerrain(heightProgram);
+  const detailU = shareTerrain(detailProgram);
+  gl.uniform1f(detailU("uTexel"), (X1 - X0) / detailSize[0]);
+  const shadowU = shareTerrain(shadowProgram);
+  const uT = shareTerrain(terrain);
+
+  const bake = (program: WebGLProgram, fb: WebGLFramebuffer | null, w: number, h: number) => {
+    gl.useProgram(program);
+    gl.bindVertexArray(quadVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.viewport(0, 0, w, h);
+    gl.disable(gl.DEPTH_TEST);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.enable(gl.DEPTH_TEST);
+  };
+  // Once: the heightfield, then its surface detail. The detail is the one
+  // heavy pass, so it goes in a strip a frame: the GPU is the whole
+  // browser's, and one long draw would hold up everything on it.
+  bake(heightProgram, heightFb, NX, NZ);
+  const STRIPS = 10;
+  let strip = 0;
+  const bakeStrip = () => {
+    const [w, h] = detailSize;
+    const from = Math.floor((h * strip) / STRIPS);
+    strip += 1;
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, from, w, Math.floor((h * strip) / STRIPS) - from);
+    bake(detailProgram, detailFb, w, h);
+    gl.disable(gl.SCISSOR_TEST);
+  };
+
+  /* Theme */
+  const applyTheme = () => {
+    const dark = document.documentElement.classList.contains("dark");
+    gl.useProgram(terrain);
+    gl.uniform3fv(uT("uFog"), readColour("--background"));
+    // Light in linear space. Dark: alpenglow over blue dusk. Light: a clear
+    // golden morning, the way Machapuchare looks from Sarangkot.
+    const set = dark
+      ? { sun: [1.75, 1.1, 0.72], sky: [0.05, 0.075, 0.15], rock: [0.06, 0.05, 0.048], snow: [0.82, 0.84, 0.9], haze: [0.05, 0.065, 0.11] }
+      : { sun: [2.0, 1.4, 0.82], sky: [0.075, 0.13, 0.3], rock: [0.085, 0.065, 0.055], snow: [0.84, 0.86, 0.9], haze: [0.5, 0.58, 0.74] };
+    gl.uniform3fv(uT("uSunColor"), set.sun);
+    gl.uniform3fv(uT("uSky"), set.sky);
+    gl.uniform3fv(uT("uRock"), set.rock);
+    gl.uniform3fv(uT("uSnow"), set.snow);
+    gl.uniform3fv(uT("uHaze"), set.haze);
+  };
+  applyTheme();
+  gl.enable(gl.DEPTH_TEST);
+
+  /* State */
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const rest = { az: -0.95, el: 0.34, yaw: 0 };
+  const goal = { ...rest };
+  const current = reduce ? { ...rest } : { az: -1.5, el: 0.06, yaw: 0 };
+  let shown = false;
+  let cssW = 1;
+  let cssH = 1;
+  let onScreen = true;
+  let lastSun: Vec3 = [0, 0, 0];
+  let lastPublished: Vec3 = [9, 9, 9];
+
+  const resize = () => {
+    cssW = canvas.clientWidth;
+    cssH = canvas.clientHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, isModest() ? 1 : TERRAIN_DPR);
+    canvas.width = Math.max(1, Math.round(cssW * dpr));
+    canvas.height = Math.max(1, Math.round(cssH * dpr));
+  };
+
+  const draw = () => {
+    const { eye, mvp } = cameraFor(current.yaw, cssW / cssH);
+    // Azimuth is in screen terms (negative = from the left); world x is
+    // mirrored on screen, so flip it for the shaders.
+    const screen = norm([
+      Math.cos(current.el) * Math.sin(current.az),
+      Math.sin(current.el),
+      -Math.cos(current.el) * Math.cos(current.az) * 0.6,
+    ]);
+    const sun: Vec3 = [-screen[0], screen[1], screen[2]];
+
+    if (Math.abs(sun[0] - lastSun[0]) + Math.abs(sun[1] - lastSun[1]) + Math.abs(sun[2] - lastSun[2]) > 1e-4) {
+      // Only when the sun has moved: the shadow map.
+      gl.useProgram(shadowProgram);
+      gl.uniform3fv(shadowU("uSun"), sun);
+      bake(shadowProgram, shadowFb, ...SHADOW_SIZE);
+      lastSun = sun;
+    }
+
+    // Every frame: the terrain.
+    gl.useProgram(terrain);
+    gl.bindVertexArray(terrainVao);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniformMatrix4fv(uT("uMvp"), false, mvp);
+    gl.uniform3fv(uT("uEye"), eye);
+    gl.uniform3fv(uT("uSun"), sun);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
+    if (!shown) {
+      shown = true;
+      onDrawn();
+    }
+
+    // Only touch the page's styles when the shadow would visibly change.
+    if (Math.abs(screen[0] - lastPublished[0]) + Math.abs(screen[1] - lastPublished[1]) > 0.02) {
+      lastPublished = screen;
+      onSun?.(screen);
+    }
+  };
+
+  let frame = 0;
+  let running = false;
+  const step = () => {
+    if (!onScreen) {
+      running = false;
+      return;
+    }
+    if (strip < STRIPS) {
+      bakeStrip();
+      frame = requestAnimationFrame(step);
+      return;
+    }
+    const ease = 0.06;
+    current.az += (goal.az - current.az) * ease;
+    current.el += (goal.el - current.el) * ease;
+    current.yaw += (goal.yaw - current.yaw) * ease;
+    const settled =
+      Math.abs(goal.az - current.az) < 5e-4 &&
+      Math.abs(goal.el - current.el) < 5e-4 &&
+      Math.abs(goal.yaw - current.yaw) < 5e-4;
+    if (settled) Object.assign(current, goal);
+    draw();
+    running = !settled;
+    if (running) frame = requestAnimationFrame(step);
+  };
+  const kick = () => {
+    if (!onScreen) return;
+    if (reduce && strip === STRIPS) return draw();
+    if (!running) {
+      running = true;
+      frame = requestAnimationFrame(step);
+    }
+  };
+  const redraw = () => {
+    if (!running && onScreen && strip === STRIPS) draw();
+  };
+
+  const onPointer = (event: PointerEvent) => {
+    if (event.pointerType !== "mouse" || !onScreen || "climb" in document.documentElement.dataset) return;
+    const nx = event.clientX / window.innerWidth - 0.5;
+    const ny = event.clientY / window.innerHeight - 0.5;
+    goal.az = nx * 2.6;
+    goal.el = 0.36 - ny * 0.36;
+    goal.yaw = nx * 0.08;
+    kick();
+  };
+  const onLeave = () => {
+    Object.assign(goal, rest);
+    kick();
+  };
+  const themeWatch = new MutationObserver(() => {
+    applyTheme();
+    redraw();
+  });
+  themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+  const visibility = new IntersectionObserver(([entry]) => {
+    onScreen = entry.isIntersecting;
+    if (onScreen) kick();
+  });
+  visibility.observe(canvas);
+
+  resize();
+  kick();
+  let resizeFrame = 0;
+  const sizes = new ResizeObserver(() => {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resize();
+      if (running || strip < STRIPS) return;
+      draw();
+    });
+  });
+  sizes.observe(canvas);
+  window.addEventListener("pointermove", onPointer, { passive: true });
+  document.documentElement.addEventListener("pointerleave", onLeave);
+
+  return () => {
+    cancelAnimationFrame(frame);
+    cancelAnimationFrame(resizeFrame);
+    sizes.disconnect();
+    visibility.disconnect();
+    themeWatch.disconnect();
+    window.removeEventListener("pointermove", onPointer);
+    document.documentElement.removeEventListener("pointerleave", onLeave);
+  };
 }

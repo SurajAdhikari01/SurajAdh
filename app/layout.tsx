@@ -1,5 +1,4 @@
 import type { Metadata, Viewport } from 'next'
-import { Analytics } from '@vercel/analytics/next'
 import { siteDescription, siteName, siteTitle, siteUrl } from '@/lib/site'
 import './globals.css'
 import { ExploreHost } from '@/components/explore/explore-host'
@@ -112,7 +111,6 @@ export default async function RootLayout({
           {children}
           <ExploreHost projects={climbProjects} />
         </MotionPreferences>
-        {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
     </html>
   )

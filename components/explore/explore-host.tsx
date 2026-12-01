@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ModeSwitch } from "@/components/mode-switch";
 import { ISLAND, MenuPanel, currentItem, goToItem, itemCount } from "@/components/travel/menu-panel";
 import { useTravel } from "@/components/travel/use-travel";
+import { isCapable, isModest } from "@/lib/device";
 import { afterPaint, prefersStill } from "@/lib/motion";
 import { getView, home, menu, setView, travelTo, useView, type Mode } from "@/lib/view";
 import type { ExploreProject } from "./world";
@@ -14,22 +15,27 @@ import "@/app/explore/explore.css";
 /*
  * Sits above the routes. It keeps the mountain alive: going back to the 2D
  * site only hides and pauses it, so the built scene and the reader's place on
- * the trail are still there on return, and from the home page it is built
- * ahead of time, in idle moments. And it runs the travelling between views,
+ * the trail are still there on return. And it runs the travelling between views,
  * which has to outlive the pages it goes between.
  */
 
 // Loaded on demand: just importing the world works out the whole trail.
-const ExploreClient = dynamic(() => import("./explore-client").then((m) => m.ExploreClient));
+const loadClimb = () => import("./explore-client").then((m) => m.ExploreClient);
+const ExploreClient = dynamic(loadClimb);
 
-const SETTLE_MS = 1200;
-
-// Phones and metered or low-memory devices build it only when it is asked for.
-function canPreload() {
-  const n = navigator as Navigator & { connection?: { saveData?: boolean }; deviceMemory?: number };
-  if (n.connection?.saveData || (n.deviceMemory ?? 8) < 4) return false;
-  return !window.matchMedia("(pointer: coarse) and (max-width: 900px)").matches;
+// The home page, if it is mounted, stays mounted under the climb: only the
+// address changes, so coming back to it uncovers it instead of building it
+// again in the middle of a flight.
+function goTo(router: ReturnType<typeof useRouter>, url: string) {
+  if (document.querySelector("#main-content")) window.history.pushState(null, "", url);
+  else router.push(url, { scroll: false });
 }
+
+const CLIMB_TITLE = "Explore in 3D — Suraj Adhikari";
+const SETTLE_MS = 1200;
+// Left in a background tab this long, a scene nobody is on gives back its GPU
+// memory. It is built again when it is next wanted.
+const FORGET_MS = 60000;
 
 export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
   const router = useRouter();
@@ -50,6 +56,10 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
   const mode: Mode = onExplore ? "3d" : cli ? "cli" : "2d";
   const flying = phase !== "rest";
 
+  // Otherwise the views simply change.
+  const { ready: mapReady } = travel;
+  const canFly = useCallback(() => !prefersStill() && !isModest() && mapReady(), [mapReady]);
+
   const settle = useCallback(() => {
     cancel.current();
     travel.end();
@@ -60,7 +70,7 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
   // Sets down on a view: its page is already filling the window.
   const landOn = useCallback((next: Mode) => {
     if (next !== "3d") home.call(next);
-    else if (pathRef.current !== "/explore") return router.push("/explore");
+    else if (pathRef.current !== "/explore") return goTo(router, "/explore");
     cancel.current();
     cancel.current = afterPaint(settle);
   }, [router, settle]);
@@ -71,12 +81,12 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
     let asked = pathRef.current === "/";
     let smooth = 0;
     let waited = 0;
-    const fresh = !asked;
+    const fresh = !asked && !document.querySelector("#main-content");
     return {
       at,
       ready: (dt: number) => {
         if (next === "3d") return true;
-        if (!asked) router.push(next === "cli" ? "/#cli" : "/", { scroll: false });
+        if (!asked) goTo(router, next === "cli" ? "/#cli" : "/");
         asked = true;
         if (pathRef.current !== "/" || !document.querySelector("#main-content")) return false;
         smooth = dt < 24 ? smooth + 1 : 0;
@@ -108,12 +118,25 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
     if (travel.phaseRef.current !== "rest") {
       // Landed on the climb, or left the map for some other page.
       if (!onHome) settle();
-    } else if (from === "/explore" && onHome && !prefersStill()) {
+    } else if (from === "/explore" && onHome && canFly()) {
       // Back, or a link: the site is there already, so travel to it.
       flyFrom("3d", window.location.hash === "#cli" ? "cli" : "2d");
     } else setView({ target: null });
-  }, [pathname, onExplore, onHome, travel, settle, flyFrom]);
+  }, [pathname, onExplore, onHome, travel, settle, flyFrom, canFly]);
   useEffect(() => () => cancel.current(), []);
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    setView({ climb: onExplore });
+    if (!onExplore) return;
+    root.dataset.climb = "";
+    const title = document.title;
+    const kept = !!document.querySelector("#main-content");
+    if (kept) document.title = CLIMB_TITLE;
+    return () => {
+      delete root.dataset.climb;
+      if (kept) document.title = title;
+    };
+  }, [onExplore]);
   useEffect(() => setView({ landed: true }), []);
 
   // Have the next page's code in hand, so no flight waits on the network.
@@ -147,9 +170,10 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
       return;
     }
     if (travel.phaseRef.current !== "rest" || target || next === mode) return;
-    if (!prefersStill()) return flyFrom(mode, next);
+    if (canFly()) return flyFrom(mode, next);
     if (next !== "3d" && mode !== "3d") return home.call(next);
-    router.push(next === "3d" ? "/explore" : next === "cli" ? "/#cli" : "/", { scroll: false });
+    goTo(router, next === "3d" ? "/explore" : next === "cli" ? "/#cli" : "/");
+    if (next !== "3d") home.call(next);
   };
 
   // The page shrinks, whole, to make the menu room.
@@ -185,22 +209,39 @@ export function ExploreHost({ projects }: { projects: ExploreProject[] }) {
     return () => offs.forEach((off) => off());
   }, []);
 
+  // Reaching for it is the first sign it is wanted: start building then, on
+  // machines known to be up to it. Never unasked: two sites' worth of GPU
+  // work at load is enough to freeze or crash a modest one.
   const reach = (next: Mode) => {
-    if (next === "3d" && onHome && canPreload()) setMounted(true);
+    if (next === "3d" && onHome && isCapable()) setMounted(true);
   };
 
   const { warm: warmMap } = travel;
   useEffect(() => {
-    // The map's shader compiles while nothing is moving.
-    if (terminal || onExplore) warmMap();
+    if (!terminal && !onExplore) return;
+    // With the site up and quiet: the map's shader, compiled in the
+    // background, and the climb's code. Nothing is drawn.
+    const id = window.setTimeout(() => {
+      if (isModest()) return;
+      warmMap();
+      if (isCapable()) void loadClimb().then(() => import("./scene")).catch(() => {});
+    }, SETTLE_MS);
+    return () => window.clearTimeout(id);
   }, [terminal, onExplore, warmMap]);
 
+  // A scene nobody is on, in a tab nobody is looking at.
+  const [seen, setSeen] = useState(true);
   useEffect(() => {
-    // Last in line: the site first, then the terminal, then this.
-    if (mounted || !onHome || !terminal || !canPreload()) return;
-    const timer = window.setTimeout(() => setMounted(true), SETTLE_MS);
+    const look = () => setSeen(!document.hidden);
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, []);
+  useEffect(() => {
+    if (!mounted || seen || onExplore || flying) return;
+    const timer = window.setTimeout(() => setMounted(false), FORGET_MS);
     return () => window.clearTimeout(timer);
-  }, [mounted, onHome, terminal]);
+  }, [mounted, seen, onExplore, flying]);
 
   return (
     <>

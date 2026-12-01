@@ -1,5 +1,4 @@
 import { CatmullRomCurve3, Vector3 } from "three";
-import { ImprovedNoise } from "three/examples/jsm/math/ImprovedNoise.js";
 
 /*
  * The explorable range: one analytic heightfield shared by the terrain mesh,
@@ -53,8 +52,57 @@ export const STATIONS: Station[] = [
 
 /* ── Noise ──────────────────────────────────────────────────────────────── */
 
-const perlin = new ImprovedNoise();
-const noise = (x: number, z: number) => perlin.noise(x, z, 0.371) * 1.4; // ~[-1, 1]
+// prettier-ignore
+const PERMUTATION = [
+  151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
+  247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,
+  74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122, 60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54,
+  65, 25, 63, 161, 1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169, 200, 196, 135, 130, 116, 188, 159, 86, 164, 100, 109, 198, 173, 186, 3, 64,
+  52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126, 255, 82, 85, 212, 207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
+  119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9, 129, 22, 39, 253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104,
+  218, 246, 97, 228, 251, 34, 242, 193, 238, 210, 144, 12, 191, 179, 162, 241, 81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31, 181, 199, 106, 157,
+  184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93, 222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180,
+];
+// ImprovedNoise's noise(x, z, 0.371), with everything that never changes on
+// that one slice worked out ahead: the whole mountain is made of calls to it.
+const SLICE = 0.371;
+const SLICE_FADE = SLICE * SLICE * SLICE * (SLICE * (SLICE * 6 - 15) + 10);
+const P = new Uint8Array(1024);
+PERMUTATION.forEach((v, i) => { P[i] = P[i + 256] = P[i + 512] = P[i + 768] = v; });
+function grad(hash: number, x: number, y: number, z: number) {
+  const h = hash & 15;
+  const u = h < 8 ? x : y;
+  const v = h < 4 ? y : h === 12 || h === 14 ? x : z;
+  return ((h & 1) === 0 ? u : -u) + ((h & 2) === 0 ? v : -v);
+}
+function noise(px: number, pz: number) {
+  const fx = Math.floor(px);
+  const fy = Math.floor(pz);
+  const X = fx & 255;
+  const Y = fy & 255;
+  const x = px - fx;
+  const y = pz - fy;
+  const x1 = x - 1;
+  const y1 = y - 1;
+  const u = x * x * x * (x * (x * 6 - 15) + 10);
+  const v = y * y * y * (y * (y * 6 - 15) + 10);
+  const A = P[X] + Y;
+  const B = P[X + 1] + Y;
+  const AA = P[A];
+  const AB = P[A + 1];
+  const BA = P[B];
+  const BB = P[B + 1];
+  let a = grad(P[AA], x, y, SLICE);
+  let b = grad(P[AB], x, y1, SLICE);
+  a += u * (grad(P[BA], x1, y, SLICE) - a);
+  b += u * (grad(P[BB], x1, y1, SLICE) - b);
+  const low = a + v * (b - a);
+  a = grad(P[AA + 1], x, y, SLICE - 1);
+  b = grad(P[AB + 1], x, y1, SLICE - 1);
+  a += u * (grad(P[BA + 1], x1, y, SLICE - 1) - a);
+  b += u * (grad(P[BB + 1], x1, y1, SLICE - 1) - b);
+  return (low + SLICE_FADE * (a + v * (b - a) - low)) * 1.4; // ~[-1, 1]
+}
 
 function fbm(x: number, z: number, octaves = 5) {
   let sum = 0;
@@ -101,7 +149,9 @@ type Peak = { x: number; z: number; h: number; r: number; sharp: number; seed: n
 function peak(x: number, z: number, p: Peak) {
   const dx = x - p.x;
   const dz = z - p.z;
-  const d = Math.hypot(dx, dz);
+  const d = Math.sqrt(dx * dx + dz * dz);
+  // Further than its widest facet could reach.
+  if (d > p.r * 1.45) return 0;
   const a = Math.atan2(dz, dx);
   const facets = 1 + 0.28 * noise(Math.cos(a) * 1.8 + p.seed, Math.sin(a) * 1.8 + p.seed * 0.7);
   const t = Math.max(0, 1 - d / (p.r * facets));
@@ -137,7 +187,7 @@ export const CAMP: [number, number] = [0, 8];
 // are: within a metre or two of its line the ground takes the trail's own
 // smooth, ever-rising height. It widens at each stop into a flat camp. It is
 // built once the trail is laid out (see below); until then it is empty.
-type Bench = { xs: Float32Array; zs: Float32Array; hs: Float32Array; widen: Float32Array; grid: Map<number, number[]> };
+type Bench = { xs: Float32Array; zs: Float32Array; hs: Float32Array; widen: Float32Array; seg: Float64Array; grid: Map<number, number[]> };
 let BENCH: Bench | null = null;
 const CELL = 5;
 const cellKey = (i: number, j: number) => i * 4099 + j;
@@ -147,23 +197,26 @@ export function nearTrail(x: number, z: number) {
   if (!BENCH) return null;
   const list = BENCH.grid.get(cellKey(Math.floor(x / CELL), Math.floor(z / CELL)));
   if (!list) return null;
-  const { xs, zs, hs, widen } = BENCH;
+  const { hs, widen, seg } = BENCH;
+  // Squared distances to each piece; only the nearest is worked out in full.
   let best = Infinity;
-  let h = 0;
-  let w = 0;
-  for (const i of list) {
-    const vx = xs[i + 1] - xs[i];
-    const vz = zs[i + 1] - zs[i];
-    const len2 = vx * vx + vz * vz || 1;
-    const t = Math.min(1, Math.max(0, ((x - xs[i]) * vx + (z - zs[i]) * vz) / len2));
-    const d = Math.hypot(x - xs[i] - vx * t, z - zs[i] - vz * t);
-    if (d < best) {
-      best = d;
-      h = hs[i] + (hs[i + 1] - hs[i]) * t;
-      w = widen[i] + (widen[i + 1] - widen[i]) * t;
-    }
+  let at = 0;
+  let along = 0;
+  for (let k = 0; k < list.length; k += 1) {
+    const i = list[k];
+    const o = i * 5;
+    const dx = x - seg[o];
+    const dz = z - seg[o + 1];
+    const vx = seg[o + 2];
+    const vz = seg[o + 3];
+    let t = (dx * vx + dz * vz) * seg[o + 4];
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const ex = dx - vx * t;
+    const ez = dz - vz * t;
+    const d = ex * ex + ez * ez;
+    if (d < best) { best = d; at = i; along = t; }
   }
-  return { d: best, h, w };
+  return { d: Math.sqrt(best), h: hs[at] + (hs[at + 1] - hs[at]) * along, w: widen[at] + (widen[at + 1] - widen[at]) * along };
 }
 
 export function heightAt(x: number, z: number) {
@@ -307,7 +360,14 @@ export function trailPoint(s: number): Vec3 {
         else grid.set(key, [i]);
       }
   }
-  BENCH = { xs, zs, hs, widen, grid };
+  // Each piece's start, direction and 1 / length squared, side by side.
+  const seg = new Float64Array(n * 5);
+  for (let i = 0; i < n - 1; i += 1) {
+    const vx = xs[i + 1] - xs[i];
+    const vz = zs[i + 1] - zs[i];
+    seg.set([xs[i], zs[i], vx, vz, 1 / (vx * vx + vz * vz || 1)], i * 5);
+  }
+  BENCH = { xs, zs, hs, widen, seg, grid };
 })();
 
 /** Project flags: a row on the downhill edge of Camp II, beyond its writing. */

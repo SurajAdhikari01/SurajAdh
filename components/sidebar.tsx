@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import dynamic from "next/dynamic";
 import type { TerminalProject } from "@/components/portfolio-terminal";
-import { getView, home, toggleMenu, setView, travelTo } from "@/lib/view";
+import { getView, home, toggleMenu, setView, travelTo, useView } from "@/lib/view";
 
 const loadTerminal = () => import("@/components/portfolio-terminal").then((m) => m.PortfolioTerminal);
 const PortfolioTerminal = dynamic(loadTerminal, { ssr: false });
@@ -17,6 +17,7 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
   const [isDark, setIsDark] = useState(false);
   const [cliMode, setCliMode] = useState(false);
   const [terminal, setTerminal] = useState(false);
+  const { climb } = useView();
 
   // Coming back to /#cli from the climb opens the terminal before the page
   // paints. A fresh load always rests on the site.
@@ -42,8 +43,8 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
   }, []);
 
   useLayoutEffect(() => {
-    document.querySelectorAll<HTMLElement>("#main-content, .gui-chrome-layer").forEach((el) => { el.inert = cliMode; });
-  }, [cliMode]);
+    document.querySelectorAll<HTMLElement>("#main-content, .gui-chrome-layer").forEach((el) => { el.inert = cliMode || climb; });
+  }, [cliMode, climb]);
 
   useEffect(() => {
     let saved: string | null = null;
@@ -61,7 +62,7 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !getView().climb) {
         event.preventDefault();
         travelTo.call(getView().cli ? "2d" : "cli");
       }
@@ -113,8 +114,8 @@ export function Sidebar({ projects }: { projects: TerminalProject[] }) {
         </div>
       </div>
 
-      <section className={`cli-site-mode${cliMode ? " is-open" : ""}`} aria-label="Terminal" inert={!cliMode}>
-        {terminal && <PortfolioTerminal projects={projects} autoFocus={cliMode} onExit={() => travelTo.call("2d")} />}
+      <section className={`cli-site-mode${cliMode ? " is-open" : ""}`} aria-label="Terminal" inert={!cliMode || climb}>
+        {terminal && <PortfolioTerminal projects={projects} autoFocus={cliMode && !climb} onExit={() => travelTo.call("2d")} />}
       </section>
     </>
   );

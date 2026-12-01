@@ -88,7 +88,9 @@ const float CITY = 9.0;
 vec4 tile(int k, vec2 p) {
   vec2 q = (p - uIsle[k]) / (uRad * 1.4) * 0.5 + 0.5;
   vec2 c = clamp(q, 0.004, 0.996);
-  vec4 t = texture(uMap, vec2((float(k) + c.x) / 3.0, c.y));
+  // Read at a set level: a plain read inside a loop has to work out its
+  // slope, and on Windows that unrolls the whole march at compile time.
+  vec4 t = textureLod(uMap, vec2((float(k) + c.x) / 3.0, c.y), 0.0);
   t.g -= length(q - c) * 4.0;
   return t;
 }
@@ -364,8 +366,9 @@ export type WorldMap = ReturnType<typeof createWorldMap>;
 const TILE = 640;
 
 export function createWorldMap(canvas: HTMLCanvasElement) {
-  const gl = canvas.getContext("webgl2", { antialias: false, alpha: true, premultipliedAlpha: true, powerPreference: "high-performance" });
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: true, premultipliedAlpha: true, powerPreference: "high-performance", failIfMajorPerformanceCaveat: true });
   if (!gl) return null;
+  const parallel = gl.getExtension("KHR_parallel_shader_compile");
   // Finer steps of height where the GPU can write them.
   const fine = !!gl.getExtension("EXT_color_buffer_float") || !!gl.getExtension("EXT_color_buffer_half_float");
   const build = (source: string) => {
@@ -426,6 +429,11 @@ export function createWorldMap(canvas: HTMLCanvasElement) {
   };
 
   return {
+    /** Compiled, so that a flight can start without waiting on it. */
+    ready() {
+      if (failed || gl.isContextLost()) return false;
+      return !!at || !parallel || [bake, main].every((p) => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR));
+    },
     draw(l: Layout, cam: Camera, night: boolean) {
       if (failed || gl.isContextLost()) return;
       if (!at) prepare();

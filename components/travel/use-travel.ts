@@ -42,6 +42,9 @@ export function useTravel() {
     if (!map.current && canvas.current) map.current = createWorldMap(canvas.current);
   }, []);
 
+  /** Whether the map can be flown over now. */
+  const ready = useCallback(() => !!map.current?.ready(), []);
+
   const draw = useCallback((c: Camera) => {
     const l = plan.current;
     if (!l) return;
@@ -99,7 +102,7 @@ export function useTravel() {
   }, []);
 
   return useMemo(
-    () => ({ phase, phaseRef, canvas, warm, begin, end, flyTo, skip }),
-    [phase, warm, begin, end, flyTo, skip],
+    () => ({ phase, phaseRef, canvas, warm, ready, begin, end, flyTo, skip }),
+    [phase, warm, ready, begin, end, flyTo, skip],
   );
 }
