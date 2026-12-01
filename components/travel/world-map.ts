@@ -56,11 +56,16 @@ void main() {
   float h = 0.0;
   if (k == 1) h = clamp(l * 0.95, 0.0, 1.0) + 0.24 * (fbm(u * 1.5 + 40.0, 4) - 0.5) * smoothstep(0.0, 0.3, l) * smoothstep(0.75, 0.4, l);
   if (k == 2) {
-    float cone = exp(-dot(u - vec2(0.04, -0.06), u - vec2(0.04, -0.06)) * 4.6);
-    float side = exp(-dot(u - vec2(-0.42, 0.12), u - vec2(-0.42, 0.12)) * 13.0);
-    float r = ridge(u * 2.1 + 4.0);
-    float crest = pow(max(0.0, 1.0 - length(u - vec2(0.04, -0.06)) * 1.35), 1.35);
-    h = smoothstep(0.0, 0.42, l) * (0.05 + 0.17 * r * (0.45 + cone) + crest * (0.62 + 0.34 * r) + side * (0.12 + 0.28 * r));
+    // A sharp summit with spurs running down from it, and two lesser peaks.
+    vec2 bend = vec2(fbm(u * 3.1 + 21.0, 4), fbm(u * 3.1 + 57.0, 4)) - 0.5;
+    vec2 d = u - vec2(0.03, 0.10) + bend * 0.20;
+    float spur = abs(sin(atan(d.y, d.x) * 2.5 + 0.9 + bend.x * 2.2));
+    float main_ = max(0.0, 1.0 - length(d) * (1.35 + 0.55 * spur));
+    float west = max(0.0, 1.0 - length(u - vec2(-0.40, 0.20) + bend * 0.24) * 2.5);
+    float east = max(0.0, 1.0 - length(u - vec2(0.38, 0.28) + bend * 0.24) * 2.9);
+    float rise = max(pow(main_, 1.2) * 1.06, max(west * 0.52, east * 0.36));
+    float r = ridge(TURN * u * 5.3 + bend + 4.0);
+    h = smoothstep(0.0, 0.42, l) * (0.06 + 0.07 * r + rise + (r - 0.5) * 0.30 * min(rise, 0.4));
   }
   o = vec4(h, l, fbm(u * 9.0, 4), 1.0);
 }`;

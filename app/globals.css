@@ -289,7 +289,8 @@
 [data-menu="2d"] #main-content, [data-menu="cli"] .cli-site-mode, [data-menu="3d"] .view-sheet { transform: translateY(var(--menu-top)) scale(var(--menu-scale)); clip-path: inset(0 round 30px); pointer-events: none; }
 .view-sheet { overflow: clip; }
 /* Its scrollbar gives way to the rail, but keeps its room: nothing shifts. */
-@supports not selector(::-webkit-scrollbar) { [data-menu] :is(#main-content, .tx-screen, .xp-scroll) { scrollbar-color: transparent transparent; } }
+[data-menu] :is(.tx-screen, .xp-scroll) { scrollbar-color: transparent transparent; }
+@supports not selector(::-webkit-scrollbar) { [data-menu] #main-content { scrollbar-color: transparent transparent; } }
 [data-menu] :is(#main-content, .tx-screen, .xp-scroll)::-webkit-scrollbar-thumb, [data-menu] :is(#main-content, .tx-screen, .xp-scroll)::-webkit-scrollbar-track { background: transparent; }
 .menu-rail { position: absolute; top: calc(var(--menu-top) + 30px); left: calc(var(--menu-inset) + var(--menu-width) + 14px); width: 4px; height: calc(var(--menu-height) - 60px); border-radius: 4px; background: color-mix(in oklab, var(--menu-fg) 10%, transparent); animation: menu-aside .5s .5s both; }
 .menu-rail i { display: block; width: 4px; border-radius: 4px; background: var(--primary); }
