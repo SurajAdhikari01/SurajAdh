@@ -59,7 +59,8 @@ void main() {
     float cone = exp(-dot(u - vec2(0.04, -0.06), u - vec2(0.04, -0.06)) * 4.6);
     float side = exp(-dot(u - vec2(-0.42, 0.12), u - vec2(-0.42, 0.12)) * 13.0);
     float r = ridge(u * 2.1 + 4.0);
-    h = smoothstep(0.0, 0.42, l) * (0.05 + 0.17 * r * (0.45 + cone) + cone * (0.34 + 0.30 * r) + pow(cone, 4.0) * 0.16 + side * (0.12 + 0.28 * r));
+    float crest = pow(max(0.0, 1.0 - length(u - vec2(0.04, -0.06)) * 1.35), 1.35);
+    h = smoothstep(0.0, 0.42, l) * (0.05 + 0.17 * r * (0.45 + cone) + crest * (0.62 + 0.34 * r) + side * (0.12 + 0.28 * r));
   }
   o = vec4(h, l, fbm(u * 9.0, 4), 1.0);
 }`;
@@ -119,10 +120,11 @@ float height(int k, vec2 p) {
     float v = t.r * 8.0;
     // The top sheet lies flat over everything under it.
     vec2 d = abs((p - uIsle[1]) / uUnit - vec2(0.0, 0.02)) - vec2(0.42, 0.33);
-    if (max(d.x, d.y) < 0.0) return 0.40;
+    if (max(d.x, d.y) < 0.0) return 0.272;
+    v = min(v, 4.95);
     return (floor(v) + smoothstep(0.94, 1.0, fract(v))) * 0.052 + 0.018 * smoothstep(0.0, 0.02, t.g);
   }
-  return t.r * 0.82 + 0.012 * smoothstep(0.0, 0.03, t.g);
+  return min(t.r * 0.66, TOP - 0.02) + 0.012 * smoothstep(0.0, 0.03, t.g);
 }
 
 float bar(vec2 p, vec2 at, vec2 size) { vec2 d = abs(p - at) - size; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }

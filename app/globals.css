@@ -285,11 +285,11 @@
 /* The page's shadow. Clipped to its round corners, it can't cast its own. */
 .menu-stage::after { content: ""; position: absolute; top: var(--menu-top); left: var(--menu-inset); width: var(--menu-width); height: var(--menu-height); border-radius: 24px; box-shadow: 0 30px 90px #2a1d1233; }
 .dark .menu-stage::after, .menu-stage.is-3d::after { box-shadow: 0 30px 90px #000000a0; }
-:is(#main-content, .cli-site-mode, .view-sheet) { transform-origin: 50% 0; clip-path: inset(0 round 0px); transition: transform .7s cubic-bezier(.32,.72,0,1), clip-path .7s cubic-bezier(.32,.72,0,1); }
+:where(#main-content, .cli-site-mode, .view-sheet) { transform-origin: 50% 0; clip-path: inset(0 round 0px); transition: transform .7s cubic-bezier(.32,.72,0,1), clip-path .7s cubic-bezier(.32,.72,0,1); }
 [data-menu="2d"] #main-content, [data-menu="cli"] .cli-site-mode, [data-menu="3d"] .view-sheet { transform: translateY(var(--menu-top)) scale(var(--menu-scale)); clip-path: inset(0 round 30px); pointer-events: none; }
 .view-sheet { overflow: clip; }
 /* Its scrollbar gives way to the rail, but keeps its room: nothing shifts. */
-[data-menu] :is(#main-content, .tx-screen, .xp-scroll) { scrollbar-color: transparent transparent; }
+@supports not selector(::-webkit-scrollbar) { [data-menu] :is(#main-content, .tx-screen, .xp-scroll) { scrollbar-color: transparent transparent; } }
 [data-menu] :is(#main-content, .tx-screen, .xp-scroll)::-webkit-scrollbar-thumb, [data-menu] :is(#main-content, .tx-screen, .xp-scroll)::-webkit-scrollbar-track { background: transparent; }
 .menu-rail { position: absolute; top: calc(var(--menu-top) + 30px); left: calc(var(--menu-inset) + var(--menu-width) + 14px); width: 4px; height: calc(var(--menu-height) - 60px); border-radius: 4px; background: color-mix(in oklab, var(--menu-fg) 10%, transparent); animation: menu-aside .5s .5s both; }
 .menu-rail i { display: block; width: 4px; border-radius: 4px; background: var(--primary); }
